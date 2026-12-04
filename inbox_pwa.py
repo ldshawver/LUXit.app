@@ -92,23 +92,31 @@ def _phone_pwa_license_gate():
     company = _get_company(user) if user else None
     if not user or not company:
         return None
-    from services.license_service import PHONE_PWA_FEATURE, license_status_details
+    from services.license_service import PHONE_PWA_FEATURE, license_block_message, license_status_details
     details = license_status_details(company.id, PHONE_PWA_FEATURE)
     g.license_warning = details.get("warning")
+    g.license_classification = details.get("classification")
     if details["allowed"]:
         return None
+    message = license_block_message(details, company, "Phone/PWA Communications")
+    logger.warning("PWA license gate denied path=%s company_id=%s status=%s", path, company.id, details["status"])
     if path.startswith("/api/"):
         return jsonify({
             "success": False,
-            "error": "Phone/PWA Communications license is not active.",
+            "error": message,
             "feature_key": PHONE_PWA_FEATURE,
             "status": details["status"],
+            "company_id": company.id,
+            "company_name": company.name,
             "billing_url": "/settings/billing",
+            "entitlements_url": "/api/entitlements",
         }), 402
     return render_template(
         "licenses/feature_blocked.html",
         status=details["status"],
-        message="Phone/PWA Communications is suspended or not licensed. Update billing or contact support.",
+        message=message,
+        company=company,
+        retry_url=path,
     ), 402
 
 
@@ -234,29 +242,14 @@ def _require_auth():
 
 
 def _get_company(user):
-    """Return the user's active company, or None — never falls back to an arbitrary company."""
-    from models import Company, UserCompanyAccess
-    # 1. Prefer the is_default=True access row
-    acc = UserCompanyAccess.query.filter_by(user_id=user.id, is_default=True).first()
-    if acc:
-        c = db.session.get(Company, acc.company_id)
-        if c:
-            return c
-    # 2. Any access row (first one found)
-    acc = UserCompanyAccess.query.filter_by(user_id=user.id).first()
-    if acc:
-        c = db.session.get(Company, acc.company_id)
-        if c:
-            return c
-    # 3. Explicit default_company_id pointer
-    if user.default_company_id:
-        c = db.session.get(Company, user.default_company_id)
-        if c:
-            return c
-    # 4. Platform admins get the first active company as a fallback context
-    if user.is_admin:
-        return Company.query.filter_by(is_active=True).first()
-    return None
+    """Return the user's active company, or None — never falls back to an arbitrary company.
+
+    Delegates to the canonical resolver so the PWA follows the same tenant the
+    desktop app switched to (``/companies/switch/<id>``) instead of a stale
+    ``is_default`` access row.
+    """
+    from services.tenant_context import resolve_active_company
+    return resolve_active_company(user)
 
 
 def _check_mobile_inbox_access(user, company) -> bool:

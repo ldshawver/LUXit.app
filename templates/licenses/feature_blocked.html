@@ -1,1 +1,12 @@
-{% extends "base.html" %}{% block title %}Feature unavailable{% endblock %}{% block content %}<div class="alert alert-danger"><h1>Feature unavailable</h1><p>{{ message or 'This licensed feature is not currently active.' }}</p><p>Status: {{ status }}</p><a class="btn btn-primary" href="/settings/billing">Open billing</a></div>{% endblock %}
+{% extends "base.html" %}{% block title %}Feature unavailable{% endblock %}{% block content %}
+<div class="alert alert-danger">
+  <h1 class="h4">Feature unavailable</h1>
+  <p>{{ message or 'This licensed feature is not currently active.' }}</p>
+  {% if company %}<p class="mb-1 small">Workspace: <strong>{{ company.name }}</strong> (ID {{ company.id }})</p>{% endif %}
+  <p class="small">Status: <code>{{ status }}</code></p>
+  <p class="small text-muted mb-3">Licensing is checked live on every request. If access was just restored, retry — no reinstall is needed. If this is the wrong workspace, switch companies in the main app and retry.</p>
+  <a class="btn btn-primary" href="{{ retry_url or '/app/inbox' }}">Retry</a>
+  <a class="btn btn-outline-secondary" href="/dashboard">Switch workspace</a>
+  <a class="btn btn-outline-secondary" href="/settings/billing">Open billing</a>
+</div>
+{% endblock %}

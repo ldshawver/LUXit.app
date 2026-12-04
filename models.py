@@ -4074,6 +4074,30 @@ class TenantLicense(db.Model):
     company = db.relationship("Company", backref="tenant_licenses")
 
 
+class InternalOwnerLicense(db.Model):
+    """Permanent complimentary license classification for platform-owned tenants.
+
+    Bound to the immutable ``company.id``. There is intentionally no expiration,
+    trial, or renewal column: the grant stays in force until a platform
+    administrator revokes it. Only ``services.license_service`` should write it.
+    """
+    __tablename__ = "internal_owner_license"
+    __table_args__ = (db.UniqueConstraint("company_id", name="uq_internal_owner_license_company"),)
+    id = db.Column(db.Integer, primary_key=True)
+    company_id = db.Column(db.Integer, db.ForeignKey("company.id"), nullable=False, index=True)
+    classification = db.Column(db.String(40), nullable=False, default="internal_owner")
+    status = db.Column(db.String(20), nullable=False, default="active")
+    reason = db.Column(db.Text, nullable=False)
+    granted_by_user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
+    granted_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    revoked_by_user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
+    revoked_at = db.Column(db.DateTime)
+    revoke_reason = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    company = db.relationship("Company", backref=db.backref("internal_owner_license", uselist=False))
+
+
 class TenantBillingAccount(db.Model):
     __tablename__ = "tenant_billing_account"
     id = db.Column(db.Integer, primary_key=True)
