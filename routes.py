@@ -147,24 +147,25 @@ def _licensed_feature_route_gate():
         return None
     if not current_user.is_authenticated:
         return None
-    try:
-        company = current_user.get_default_company()
-        company_id = getattr(company, "id", None)
-    except Exception:
-        company_id = getattr(current_user, "default_company_id", None)
+    from services.tenant_context import resolve_active_company
+    company = resolve_active_company(current_user)
+    company_id = getattr(company, "id", None)
     if not company_id:
         return None
-    from services.license_service import PHONE_PWA_FEATURE, license_status_details
+    from services.license_service import PHONE_PWA_FEATURE, license_block_message, license_status_details
     details = license_status_details(company_id, PHONE_PWA_FEATURE)
     g.license_warning = details.get("warning")
     if details["allowed"]:
         return None
+    message = license_block_message(details, company, "Phone/PWA/SMS communications")
     if path.startswith("/api/"):
-        return jsonify({"success": False, "error": "Licensed feature is not active.", "status": details["status"]}), 402
+        return jsonify({"success": False, "error": message, "status": details["status"], "company_id": company_id}), 402
     return render_template(
         "licenses/feature_blocked.html",
         status=details["status"],
-        message="Phone/PWA/SMS communications are suspended or not licensed. Update billing or contact support.",
+        message=message,
+        company=company,
+        retry_url=path,
     ), 402
 
 

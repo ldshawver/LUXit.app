@@ -9,22 +9,20 @@ from flask_login import current_user, login_required
 
 from extensions import db
 from services.license_service import (
-    FEATURE_MODULE_SEEDS, PHONE_PWA_FEATURE, auto_suspend_past_due, cancel_license,
-    get_company_license, license_status_details, reactivate_license, seed_feature_modules,
-    suspend_license,
+    FEATURE_MODULE_SEEDS, PHONE_PWA_FEATURE, InternalOwnerLicenseError, InternalOwnerLicenseProtected,
+    auto_suspend_past_due, cancel_license, entitlements_snapshot, get_company_license,
+    get_internal_owner_grant, grant_internal_owner_license, license_status_details, reactivate_license,
+    revoke_internal_owner_license, seed_feature_modules, suspend_license,
 )
 
 license_bp = Blueprint("license_mgmt", __name__)
 
 
 def _company():
-    from models import Company, UserCompanyAccess
     if not current_user.is_authenticated:
         return None
-    if current_user.default_company_id:
-        return db.session.get(Company, current_user.default_company_id)
-    access = UserCompanyAccess.query.filter_by(user_id=current_user.id).first()
-    return db.session.get(Company, access.company_id) if access else None
+    from services.tenant_context import resolve_active_company
+    return resolve_active_company(current_user)
 
 
 def _tenant_admin_required():
@@ -92,7 +90,8 @@ def tenant_licenses_page():
     from models import FeatureModule, TenantLicense
     licenses = {l.feature_key: l for l in TenantLicense.query.filter_by(company_id=company.id).all()}
     modules = FeatureModule.query.filter_by(is_active=True).order_by(FeatureModule.category, FeatureModule.name).all()
-    return render_template("licenses/settings_licenses.html", company=company, modules=modules, licenses=licenses)
+    return render_template("licenses/settings_licenses.html", company=company, modules=modules, licenses=licenses,
+                           owner_grant=get_internal_owner_grant(company.id))
 
 
 @license_bp.route("/settings/licenses/<feature_key>")
@@ -154,6 +153,26 @@ def api_license_detail(feature_key):
     company = _tenant_admin_required()
     details = license_status_details(company.id, feature_key)
     return jsonify({"success": True, "license": _license_to_dict(details["license"]), "allowed": details["allowed"], "warning": details["warning"]})
+
+
+@license_bp.route("/api/entitlements")
+@login_required
+def api_entitlements():
+    """Live entitlements for the caller's active tenant (PWA, native app, desktop).
+
+    Not behind the license gate, so a blocked client can always refresh and see
+    exactly which tenant was evaluated and why. Scoped to the caller's own
+    resolved tenant only — it takes no tenant parameter.
+    """
+    company = _company()
+    if not company:
+        return jsonify({"success": False, "error": "No active workspace for this user."}), 403
+    snapshot = entitlements_snapshot(company.id)
+    snapshot["company_name"] = company.name
+    snapshot["evaluated_at"] = datetime.utcnow().isoformat() + "Z"
+    resp = jsonify({"success": True, "entitlements": snapshot})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @license_bp.route("/api/billing/account", methods=["GET", "PATCH"])
@@ -321,7 +340,10 @@ def api_global_license_suspend(license_id):
     from models import TenantLicense
     lic = TenantLicense.query.get_or_404(license_id)
     reason = (request.get_json() or {}).get("reason") or "manual_global_admin"
-    lic = suspend_license(lic.company_id, lic.feature_key, reason, current_user.id, "global_admin")
+    try:
+        lic = suspend_license(lic.company_id, lic.feature_key, reason, current_user.id, "global_admin")
+    except InternalOwnerLicenseProtected as exc:
+        return jsonify({"success": False, "error": str(exc), "status": "internal_owner"}), 409
     return jsonify({"success": True, "license": _license_to_dict(lic)})
 
 
@@ -341,7 +363,10 @@ def api_global_license_cancel(license_id):
     _global_admin_required()
     from models import TenantLicense
     lic = TenantLicense.query.get_or_404(license_id)
-    lic = cancel_license(lic.company_id, lic.feature_key, current_user.id, "global_admin")
+    try:
+        lic = cancel_license(lic.company_id, lic.feature_key, current_user.id, "global_admin")
+    except InternalOwnerLicenseProtected as exc:
+        return jsonify({"success": False, "error": str(exc), "status": "internal_owner"}), 409
     return jsonify({"success": True, "license": _license_to_dict(lic)})
 
 
@@ -411,3 +436,60 @@ def api_global_automation_detail(rule_id):
             setattr(rule, field, data[field])
     db.session.commit()
     return jsonify({"success": True, "rule": {"id": rule.id, "enabled": rule.enabled}})
+
+
+
+# ── Internal owner (complimentary, non-expiring) licenses ───────────────────
+# Platform administrators only. Bound to immutable company ids; every change is
+# written to license_event_log and the luxit.security_audit logger.
+
+def _owner_grant_to_dict(grant):
+    if not grant:
+        return None
+    return {
+        "id": grant.id,
+        "company_id": grant.company_id,
+        "classification": grant.classification,
+        "status": grant.status,
+        "reason": grant.reason,
+        "granted_by_user_id": grant.granted_by_user_id,
+        "granted_at": grant.granted_at.isoformat() if grant.granted_at else None,
+        "revoked_by_user_id": grant.revoked_by_user_id,
+        "revoked_at": grant.revoked_at.isoformat() if grant.revoked_at else None,
+        "revoke_reason": grant.revoke_reason,
+        "expires_at": None,
+    }
+
+
+@license_bp.route("/api/global/internal-owner-licenses")
+@login_required
+def api_global_internal_owner_licenses():
+    _global_admin_required()
+    from models import InternalOwnerLicense
+    rows = InternalOwnerLicense.query.order_by(InternalOwnerLicense.company_id).all()
+    return jsonify({"success": True, "grants": [_owner_grant_to_dict(r) for r in rows]})
+
+
+@license_bp.route("/api/global/tenants/<int:company_id>/internal-owner-license", methods=["POST", "DELETE"])
+@login_required
+def api_global_internal_owner_license(company_id):
+    _global_admin_required()
+    data = request.get_json(silent=True) or {}
+    # Explicit confirmation that the operator means this exact tenant id.
+    if str(data.get("confirm_company_id", "")) != str(company_id):
+        return jsonify({"success": False, "error": "confirm_company_id must equal the tenant id in the URL."}), 400
+    try:
+        if request.method == "POST":
+            grant, changed = grant_internal_owner_license(
+                company_id, current_user, data.get("reason"),
+                classification=data.get("classification") or "internal_owner",
+                expected_company_name=data.get("expected_company_name"),
+            )
+        else:
+            grant, changed = revoke_internal_owner_license(company_id, current_user, data.get("reason"))
+    except PermissionError:
+        abort(403)
+    except InternalOwnerLicenseError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    return jsonify({"success": True, "changed": changed, "grant": _owner_grant_to_dict(grant),
+                    "entitlements": entitlements_snapshot(company_id)})
