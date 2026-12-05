@@ -224,7 +224,7 @@ jobs:
             REMOTE_DEPLOY
 
       - name: Grant complimentary Phone/PWA license
-        if: ${{ inputs.grant_comp_tenant != '' }}
+        if: ${{ !inputs.license_only && inputs.grant_comp_tenant != '' }}
         uses: appleboy/ssh-action@v1.0.3
         env:
           GRANT_TENANT: ${{ inputs.grant_comp_tenant }}
