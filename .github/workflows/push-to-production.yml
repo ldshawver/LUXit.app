@@ -11,6 +11,11 @@ on:
         description: "Full 40-char commit SHA to deploy. Must be reachable from origin/main (normally == origin/main HEAD)."
         required: true
         type: string
+      license_only:
+        description: "Skip the deploy; only turn on a $0, non-expiring Phone/PWA license for grant_comp_tenant (direct SQL, works on the currently running code)."
+        required: false
+        default: false
+        type: boolean
       grant_comp_tenant:
         description: "Optional: tenant name or id to give a complimentary (non-expiring, unbilled) Phone/PWA license after deploy."
         required: false
@@ -55,6 +60,7 @@ jobs:
           echo "Production SSH port is reachable"
 
       - name: Deploy to Production VPS
+        if: ${{ !inputs.license_only }}
         uses: appleboy/ssh-action@v1.0.3
         env:
           DEPLOY_SHA: ${{ inputs.deploy_sha }}
@@ -241,3 +247,52 @@ jobs:
             echo "== Tenants matching: ${GRANT_TENANT} =="
             flask --app wsgi license_mgmt grant-comp "$GRANT_TENANT"
             REMOTE_GRANT
+
+      - name: License-only grant (no deploy)
+        if: ${{ inputs.license_only && inputs.grant_comp_tenant != '' }}
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          GRANT_TENANT: ${{ inputs.grant_comp_tenant }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: serveradmin
+          key: ${{ secrets.VPS_PRIVATE_KEY }}
+          port: 22
+          timeout: 60s
+          command_timeout: 5m
+          script_stop: true
+          envs: GRANT_TENANT
+          script: |
+            set -euo pipefail
+            sudo --preserve-env=GRANT_TENANT bash <<'REMOTE_LICENSE'
+            set -euo pipefail
+            APP_DIR=/root/luxit-main-canonicalize
+            echo "== Server checkout (diagnostic, read-only) =="
+            git -C "$APP_DIR" rev-parse --abbrev-ref HEAD || true
+            git -C "$APP_DIR" log --oneline -1 || true
+            git -C "$APP_DIR" status --short | head -20 || true
+            set -a; source /etc/luxit/prod.env; set +a
+            echo "== Grant Phone/PWA license =="
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -v name="$GRANT_TENANT" <<'SQL'
+            SELECT id, name FROM company WHERE id::text = :'name' OR name ILIKE '%' || :'name' || '%' ORDER BY id;
+            CREATE TEMP VIEW best AS SELECT * FROM (SELECT id, name FROM company WHERE id::text = :'name' OR name ILIKE '%' || :'name' || '%' AND (CASE WHEN id::text = :'name' OR lower(name) = lower(:'name') THEN 1 ELSE 2 END) = (SELECT min(CASE WHEN id::text = :'name' OR lower(name) = lower(:'name') THEN 1 ELSE 2 END) FROM company WHERE id::text = :'name' OR name ILIKE '%' || :'name' || '%')) b;
+            SELECT (count(*) = 1) AS one_match FROM best \gset
+            \if :one_match
+              SELECT id AS cid FROM best \gset
+              BEGIN;
+              INSERT INTO tenant_license (company_id, feature_key, status, seats_included, seats_used, monthly_price, billing_cycle, starts_at, auto_disable_enabled, grace_period_days)
+              VALUES (:cid, 'phone_pwa_communications', 'active', 999, 0, 0, 'monthly', NOW(), FALSE, 7)
+              ON CONFLICT (company_id, feature_key) DO UPDATE SET
+                status = 'active', monthly_price = 0, seats_included = GREATEST(tenant_license.seats_included, 999),
+                renews_at = NULL, trial_ends_at = NULL, canceled_at = NULL, suspended_at = NULL,
+                suspension_reason = NULL, auto_disable_enabled = FALSE, updated_at = NOW();
+              INSERT INTO license_event_log (company_id, event_type, new_status, details_json, created_at)
+              VALUES (:cid, 'license_complimentary_granted', 'active', '{"reason":"owner tenant, workflow license_only"}', NOW());
+              COMMIT;
+              SELECT company_id, feature_key, status, monthly_price, renews_at, auto_disable_enabled FROM tenant_license WHERE company_id = :cid AND feature_key = 'phone_pwa_communications';
+            \else
+              \echo 'Not exactly one tenant matched; nothing changed. Re-run with the tenant id.'
+              DO $$ BEGIN RAISE EXCEPTION 'ambiguous or missing tenant'; END $$;
+            \endif
+            SQL
+            REMOTE_LICENSE
