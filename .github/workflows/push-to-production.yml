@@ -11,6 +11,11 @@ on:
         description: "Full 40-char commit SHA to deploy. Must be reachable from origin/main (normally == origin/main HEAD)."
         required: true
         type: string
+      grant_comp_tenant:
+        description: "Optional: tenant name or id to give a complimentary (non-expiring, unbilled) Phone/PWA license after deploy."
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: push-production
@@ -211,3 +216,28 @@ jobs:
             echo "== Recent service logs =="
             cat "$recent_logs"
             REMOTE_DEPLOY
+
+      - name: Grant complimentary Phone/PWA license
+        if: ${{ inputs.grant_comp_tenant != '' }}
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          GRANT_TENANT: ${{ inputs.grant_comp_tenant }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: serveradmin
+          key: ${{ secrets.VPS_PRIVATE_KEY }}
+          port: 22
+          timeout: 60s
+          command_timeout: 5m
+          script_stop: true
+          envs: GRANT_TENANT
+          script: |
+            set -euo pipefail
+            sudo --preserve-env=GRANT_TENANT bash <<'REMOTE_GRANT'
+            set -euo pipefail
+            cd /root/luxit-main-canonicalize
+            set -a; source /etc/luxit/prod.env; set +a
+            export PATH="/root/lux-email-bot/.venv/bin:$PATH"
+            echo "== Tenants matching: ${GRANT_TENANT} =="
+            flask --app wsgi license_mgmt grant-comp "$GRANT_TENANT"
+            REMOTE_GRANT
