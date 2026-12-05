@@ -260,7 +260,7 @@ jobs:
           port: 22
           timeout: 60s
           command_timeout: 5m
-          script_stop: true
+          script_stop: false
           envs: GRANT_TENANT
           script: |
             set -euo pipefail
