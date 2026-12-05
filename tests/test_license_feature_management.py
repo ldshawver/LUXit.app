@@ -193,3 +193,31 @@ def test_live_acceptance_script_covers_required_vps_proof_steps():
         "LIVE LICENSE ACCEPTANCE: PASS",
     ]:
         assert phrase in script
+
+
+def test_complimentary_license_never_expires_or_bills(license_ctx):
+    from services.license_service import COMPLIMENTARY_STATUS, grant_complimentary_license
+    app, client, co1, co2, admin, regular, global_admin, phone_license, line = license_ctx
+    TenantLicense.query.filter_by(company_id=co2.id, feature_key=PHONE_PWA_FEATURE).delete()
+    db.session.commit()
+    assert has_feature(co2.id, PHONE_PWA_FEATURE) is False
+
+    lic = grant_complimentary_license(co2.id)
+    assert lic.status == COMPLIMENTARY_STATUS and float(lic.monthly_price) == 0
+    assert lic.renews_at is None and lic.auto_disable_enabled is False
+    assert has_feature(co2.id, PHONE_PWA_FEATURE) is True
+
+    # Stripe failures/cancellations cannot downgrade it; auto-suspend ignores it.
+    for ev in ("invoice.payment_failed", "customer.subscription.deleted"):
+        sync_license_from_stripe_event({"type": ev, "data": {"object": {"id": "in_x" if ev.startswith("invoice") else "sub_x", "customer": "cus_other_tenant"}}})
+    auto_suspend_past_due(now=datetime.utcnow() + timedelta(days=3650))
+    assert get_company_license(co2.id, PHONE_PWA_FEATURE).status == COMPLIMENTARY_STATUS
+    assert has_feature(co2.id, PHONE_PWA_FEATURE) is True
+
+
+def test_grant_comp_cli_by_name(license_ctx):
+    from services.license_service import COMPLIMENTARY_STATUS
+    app, co2 = license_ctx[0], license_ctx[3]
+    result = app.test_cli_runner().invoke(args=["license_mgmt", "grant-comp", "Other Ten"])
+    assert result.exit_code == 0, result.output
+    assert get_company_license(co2.id, PHONE_PWA_FEATURE).status == COMPLIMENTARY_STATUS
