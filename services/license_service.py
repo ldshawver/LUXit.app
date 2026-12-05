@@ -10,7 +10,10 @@ from extensions import db
 logger = logging.getLogger(__name__)
 
 PHONE_PWA_FEATURE = "phone_pwa_communications"
-ACTIVE_STATUSES = {"active", "trialing"}
+COMPLIMENTARY_STATUS = "complimentary"
+# "complimentary" = platform-owner / internal tenant license: always allowed,
+# never expires, never billed, and never changed by Stripe sync or auto-suspend.
+ACTIVE_STATUSES = {"active", "trialing", COMPLIMENTARY_STATUS}
 BLOCKED_STATUSES = {"suspended", "expired"}
 
 FEATURE_MODULE_SEEDS = [
@@ -82,6 +85,32 @@ def ensure_company_default_license(company_id: int):
     db.session.add(license_row)
     db.session.commit()
     log_license_event(company_id, license_row, "license_seeded", None, "active", {"reason": "existing deployment default"})
+    return license_row
+
+
+def grant_complimentary_license(company_id, feature_key=PHONE_PWA_FEATURE, actor_user_id=None, actor_role="system", reason="manual_grant"):
+    """Create or convert a license to a non-expiring, never-billed complimentary license."""
+    from models import TenantLicense
+    license_row = TenantLicense.query.filter_by(company_id=company_id, feature_key=feature_key).first()
+    if license_row and license_row.status == COMPLIMENTARY_STATUS:
+        return license_row
+    if not license_row:
+        seed_feature_modules(commit=False)
+        license_row = TenantLicense(company_id=company_id, feature_key=feature_key, starts_at=datetime.utcnow())
+        db.session.add(license_row)
+        db.session.flush()
+    old = license_row.status
+    license_row.status = COMPLIMENTARY_STATUS
+    license_row.monthly_price = 0
+    license_row.seats_included = max(license_row.seats_included or 0, 999)
+    license_row.renews_at = None
+    license_row.trial_ends_at = None
+    license_row.canceled_at = None
+    license_row.suspended_at = None
+    license_row.suspension_reason = None
+    license_row.auto_disable_enabled = False
+    log_license_event(company_id, license_row, "license_complimentary_granted", old, COMPLIMENTARY_STATUS, {"reason": reason}, actor_user_id, actor_role)
+    db.session.commit()
     return license_row
 
 
@@ -336,6 +365,14 @@ def sync_license_from_stripe_event(event):
         company.stripe_customer_id = customer_id
     lic = _ensure_license(company.id, PHONE_PWA_FEATURE)
     old_status = lic.status
+    if lic.status == COMPLIMENTARY_STATUS:
+        # Record invoices/subscriptions for visibility, but never downgrade a comp license.
+        if ev_type.startswith("invoice."):
+            _invoice_upsert(company, obj)
+        elif "subscription" in ev_type:
+            _subscription_upsert(company, obj)
+        db.session.commit()
+        return {"success": True, "company_id": company.id, "feature_key": PHONE_PWA_FEATURE, "status": lic.status, "complimentary": True}
 
     if ev_type in {"checkout.session.completed", "customer.subscription.created", "customer.subscription.updated"}:
         _subscription_upsert(company, obj)

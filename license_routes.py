@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+
+import click
 from datetime import datetime
 
 from flask import Blueprint, abort, jsonify, redirect, render_template, request, url_for
@@ -10,8 +12,8 @@ from flask_login import current_user, login_required
 from extensions import db
 from services.license_service import (
     FEATURE_MODULE_SEEDS, PHONE_PWA_FEATURE, auto_suspend_past_due, cancel_license,
-    get_company_license, license_status_details, reactivate_license, seed_feature_modules,
-    suspend_license,
+    COMPLIMENTARY_STATUS, get_company_license, grant_complimentary_license, license_status_details,
+    reactivate_license, seed_feature_modules, suspend_license,
 )
 
 license_bp = Blueprint("license_mgmt", __name__)
@@ -351,6 +353,12 @@ def api_global_license_grant():
     _global_admin_required()
     from models import TenantLicense
     data = request.get_json() or {}
+    if (data.get("status") or "").lower() == COMPLIMENTARY_STATUS:
+        lic = grant_complimentary_license(
+            int(data["company_id"]), data.get("feature_key") or PHONE_PWA_FEATURE,
+            actor_user_id=current_user.id, actor_role="global_admin", reason="manual_global_admin",
+        )
+        return jsonify({"success": True, "license": _license_to_dict(lic)})
     lic = get_company_license(int(data["company_id"]), data.get("feature_key") or PHONE_PWA_FEATURE)
     if not lic:
         lic = TenantLicense(company_id=int(data["company_id"]), feature_key=data.get("feature_key") or PHONE_PWA_FEATURE)
@@ -411,3 +419,25 @@ def api_global_automation_detail(rule_id):
             setattr(rule, field, data[field])
     db.session.commit()
     return jsonify({"success": True, "rule": {"id": rule.id, "enabled": rule.enabled}})
+
+
+@license_bp.cli.command("grant-comp")
+@click.argument("company")
+@click.option("--feature", default=PHONE_PWA_FEATURE, show_default=True)
+def cli_grant_complimentary(company, feature):
+    """Grant a non-expiring, unbilled license. COMPANY is a tenant id or (part of) its name.
+
+    Example:  flask --app main license_mgmt grant-comp "Lucifer Cruz"
+    """
+    import click
+    from models import Company
+    matches = [db.session.get(Company, int(company))] if company.isdigit() else \
+        Company.query.filter(Company.name.ilike(f"%{company}%")).all()
+    matches = [c for c in matches if c]
+    if not matches:
+        raise click.ClickException(f"No tenant matches {company!r}.")
+    if len(matches) > 1:
+        names = ", ".join(f"{c.id}={c.name}" for c in matches)
+        raise click.ClickException(f"Several tenants match: {names}. Pass the id instead.")
+    lic = grant_complimentary_license(matches[0].id, feature, actor_role="cli", reason="cli_grant")
+    click.echo(f"{matches[0].name} (id {matches[0].id}): {feature} -> {lic.status}")
