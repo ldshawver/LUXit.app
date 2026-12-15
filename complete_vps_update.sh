@@ -1,4 +1,6 @@
 #!/bin/bash
+: "${LUX_ADMIN_PASSWORD:?Set LUX_ADMIN_PASSWORD to the initial admin password (never commit it)}"
+export LUX_ADMIN_PASSWORD
 
 # Complete VPS Update Script - Deploy Current Replit App
 # This will completely replace your VPS app with the current version
@@ -97,12 +99,12 @@ with app.app_context():
         admin = User(
             username='admin',
             email='admin@lux.local',
-            password_hash=generate_password_hash('LuxAdmin2024!'),
+            password_hash=generate_password_hash(__import__('os').environ['LUX_ADMIN_PASSWORD']),
             is_admin=True
         )
         db.session.add(admin)
         db.session.commit()
-        print('Admin user created - Username: admin, Password: LuxAdmin2024!')
+        print('Admin user created - Username: admin (password from LUX_ADMIN_PASSWORD)')
     else:
         print('Admin user already exists')
     
@@ -203,6 +205,6 @@ echo "Visit: https://lux.lucifercruz.com"
 echo ""
 echo "Login credentials:"
 echo "Username: admin"
-echo "Password: LuxAdmin2024!"
+echo "Password: the value you set in LUX_ADMIN_PASSWORD"
 echo ""
 echo "The app should now match the design and features from your current Replit environment"

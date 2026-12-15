@@ -37,7 +37,7 @@ chmod +x vps-fix-deployment.sh
 ## After Successful Deployment:
 
 🌐 **Access your app:** https://lux.lucifercruz.com  
-🔐 **Login:** admin / admin123  
+🔐 **Login:** admin / (password from `LUX_ADMIN_PASSWORD`)  
 🔧 **Configure:** Add Microsoft Graph API and OpenAI keys  
 
 ## If You Need Help:

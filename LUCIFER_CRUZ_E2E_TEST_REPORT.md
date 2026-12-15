@@ -7,7 +7,7 @@
 
 ## TEST SETUP
 
-Lucifer Cruz is the primary test company for LUXit.app. Admin account: `luke@adiken.com` / `Luxit2026!`.
+Lucifer Cruz is the primary test company for LUXit.app. Admin account: the platform owner's account (credentials are never stored in the repository).
 
 ---
 

@@ -1,4 +1,6 @@
 #!/bin/bash
+: "${LUX_ADMIN_PASSWORD:?Set LUX_ADMIN_PASSWORD to the initial admin password (never commit it)}"
+export LUX_ADMIN_PASSWORD
 
 # Direct deployment from Replit to VPS
 # Run this script from Replit
@@ -93,7 +95,7 @@ with app.app_context():
         admin = User(
             username='admin',
             email='admin@lux.local',
-            password_hash=generate_password_hash('LuxAdmin2024!')
+            password_hash=generate_password_hash(__import__('os').environ['LUX_ADMIN_PASSWORD'])
         )
         if hasattr(admin, 'is_admin'):
             admin.is_admin = True
@@ -129,5 +131,5 @@ echo "🎉 VPS Updated Successfully!"
 echo "======"
 echo ""
 echo "Your site: https://lux.lucifercruz.com"
-echo "Login: admin / LuxAdmin2024!"
+echo "Login: admin / (password from LUX_ADMIN_PASSWORD)"
 echo ""

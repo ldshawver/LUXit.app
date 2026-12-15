@@ -129,7 +129,7 @@ with app.app_context():
         admin = User(
             username='admin',
             email='admin@yourdomain.com',
-            password_hash=generate_password_hash('admin123'),
+            password_hash=generate_password_hash(__import__('os').environ['LUX_ADMIN_PASSWORD']),
             is_admin=True
         )
         db.session.add(admin)
@@ -141,7 +141,7 @@ with app.app_context():
         db.session.add(access)
         admin.default_company_id = company.id
         db.session.commit()
-        print('Admin user created: admin / admin123')
+        print('Admin user created: admin (password from LUX_ADMIN_PASSWORD)')
         print('CHANGE THIS PASSWORD IMMEDIATELY!')
     else:
         print('Admin user already exists')
@@ -398,6 +398,6 @@ After deployment, access your site and login:
 
 - **URL:** `http://YOUR_VPS_IP/auth/login` or `https://yourdomain.com/auth/login`
 - **Username:** `admin`
-- **Password:** `admin123`
+- **Password:** the value of `LUX_ADMIN_PASSWORD` at install time
 
 **CHANGE THIS PASSWORD IMMEDIATELY after first login!**
