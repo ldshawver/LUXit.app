@@ -638,6 +638,14 @@ def _owner_audit(company, grant, event_type, old_status, new_status, actor_user,
     )
 
 
+def _record_owner_security_audit(action, actor_user, company_id, reason, status, grant_id):
+    """Append to security_audit_event. Call AFTER the license change is committed
+    (security_audit.record commits its own savepoint and never raises)."""
+    from services import security_audit
+    security_audit.record(action, actor=actor_user, company_id=company_id,
+                          detail={"reason": reason, "status": status, "license_id": grant_id})
+
+
 def grant_internal_owner_license(company_id, actor_user, reason, classification="internal_owner",
                                  expected_company_name=None):
     """Assign a permanent complimentary owner license to one tenant. Idempotent.
@@ -690,6 +698,7 @@ def grant_internal_owner_license(company_id, actor_user, reason, classification=
         event_type, old = "internal_owner_license_regranted", "revoked"
     _owner_audit(company, grant, event_type, old, INTERNAL_OWNER_STATUS, actor_user, {"reason": reason})
     db.session.commit()
+    _record_owner_security_audit(event_type, actor_user, cid, reason, INTERNAL_OWNER_STATUS, grant.id)
     return grant, True
 
 
@@ -718,4 +727,5 @@ def revoke_internal_owner_license(company_id, actor_user, reason):
     _owner_audit(company, grant, "internal_owner_license_revoked", INTERNAL_OWNER_STATUS, "revoked", actor_user,
                  {"reason": reason})
     db.session.commit()
+    _record_owner_security_audit("internal_owner_license_revoked", actor_user, cid, reason, "revoked", grant.id)
     return grant, True

@@ -131,6 +131,9 @@ def test_owner_tenant_receives_permanent_owner_entitlements(owner_ctx, which):
     assert not any(word in col for col in columns for word in ("expire", "renew", "trial", "period_end"))
     event = LicenseEventLog.query.filter_by(company_id=company.id, event_type="internal_owner_license_granted").one()
     assert event.actor_user_id == owner_ctx["platform_admin"].id and event.actor_role == "platform_admin"
+    from models import SecurityAuditEvent
+    audit = SecurityAuditEvent.query.filter_by(action="internal_owner_license_granted", company_id=company.id).one()
+    assert audit.actor_user_id == owner_ctx["platform_admin"].id and audit.outcome == "success"
 
 
 # 3 & 4 ─ no Stripe subscription, no payment method
