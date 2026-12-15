@@ -56,8 +56,7 @@ def restoration_eligible(user: User, company_id: int) -> tuple[bool, str]:
     existing = User.query.filter(User.email == user.email, User.id != user.id, User.active == True).first()
     if existing:
         return False, "Another active user already has this email"
-    max_members = getattr(company, "max_team_members", None)
-    if max_members is not None and active_team_member_count(company_id) >= max_members:
+    if not company.can_add_team_member():
         return False, "Company seat limit is reached"
     return True, "Eligible"
 

@@ -209,18 +209,22 @@ def test_new_customer_journey(env):
         entitlements.require_ai_entitlement(company_id)
 
     # 7-8. Choose a plan and complete (sandbox) checkout.
-    r = owner_c.post("/api/stripe/create-checkout-session", json={"lookup_key": "luxit_starter_monthly"})
+    # Current catalog plan (services/plans.py); grandfathered prices can't be bought by new customers.
+    assert owner_c.post("/api/stripe/create-checkout-session",
+                        json={"lookup_key": "luxit_starter_monthly"}).status_code == 400
+    r = owner_c.post("/api/stripe/create-checkout-session", json={"plan": "professional", "interval": "month"})
     assert r.status_code == 200 and r.get_json()["url"].startswith("https://checkout.stripe.test/")
     created = [kw for name, kw in env.stripe.calls if name == "checkout.Session.create"][0]
     assert created["client_reference_id"] == str(company_id)
-    assert created["line_items"] == [{"price": "price_luxit_starter_monthly", "quantity": 1}]
+    assert created["line_items"] == [{"price": "price_luxit_v2026_12_professional_monthly", "quantity": 1}]
     assert owner_c.post("/api/stripe/create-checkout-session",
-                        json={"lookup_key": "luxit_starter_monthly", "price_id": "price_free"}).status_code == 400
+                        json={"plan": "professional", "price_id": "price_free"}).status_code == 400
 
     event = {"id": f"evt_journey_{tag}", "type": "checkout.session.completed", "livemode": False,
              "data": {"object": {"id": "cs_test_journey", "object": "checkout.session", "customer": f"cus_{tag}",
                                  "subscription": f"sub_{tag}", "client_reference_id": str(company_id),
-                                 "metadata": {"company_id": str(company_id), "lookup_key": "luxit_starter_monthly",
+                                 "metadata": {"company_id": str(company_id),
+                                              "lookup_key": "luxit_v2026_12_professional_monthly",
                                               "include_setup_fee": "false"}}}}
     forged = app.test_client().post("/api/stripe/webhook", data=json.dumps(event), content_type="application/json",
                                     headers={"Stripe-Signature": "t=1,v1=deadbeef"})
@@ -233,12 +237,13 @@ def test_new_customer_journey(env):
     # 9. Correct entitlements.
     db.session.expire_all()
     company = db.session.get(Company, company_id)
-    assert (company.billing_status, company.billing_tier, company.max_team_members) == ("active", "starter", 5)
+    assert (company.billing_status, company.billing_tier, company.max_team_members) == ("active", "professional", 5)
     assert company.stripe_customer_id == f"cus_{tag}"
     assert not entitlements.is_free_plan(company_id)
     entitlements.require_ai_entitlement(company_id)  # no longer raises
     ent = owner_c.get("/api/account/entitlements").get_json()
-    assert (ent["plan"]["tier"], ent["seats"]["limit"], ent["contacts"]["limit"]) == ("starter", 5, 2500)
+    assert (ent["plan"]["tier"], ent["seats"]["limit"], ent["contacts"]["limit"]) == ("professional", 5, 10_000)
+    assert ent["plan"]["plan_id"] == "v2026_12:professional"
     assert ent["features"]["ai"] is True and ent["features"]["phone_sms"]["allowed"] is False
 
     # 10. Invite a team member, who sets their own password.

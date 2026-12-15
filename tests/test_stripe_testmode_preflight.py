@@ -4,6 +4,7 @@ import types
 import pytest
 
 from scripts.acceptance import stripe_testmode_preflight as pf
+from services import plans as _catalog
 
 URL = "https://staging.luxit.app/api/stripe/webhook"
 
@@ -22,6 +23,10 @@ def _good_prices():
         "luxit_contacts_usage_monthly": [_price("price_c", recurring={"interval": "month", "usage_type": "metered",
                                                                        "meter": "mtr_1"})],
         "luxit_setup_fee_once": [_price("price_f")],
+        # Current catalog prices (services/plans.py), with catalog amounts.
+        **{k: [_price(f"price_{k}", amount=ref.amount_cents,
+                      recurring=None if ref.kind == "onboarding" else {"interval": ref.interval, "usage_type": "licensed"})]
+           for k, ref in _catalog.PRICE_INDEX.items() if ref.plan.version == _catalog.CURRENT_VERSION},
     }
 
 
@@ -150,3 +155,11 @@ def test_contacts_meter_problems(meters, needle):
 def test_meter_event_name_matches_the_app():
     from services.stripe_billing import CONTACTS_METER_EVENT_NAME
     assert pf.METER_EVENT_NAME == CONTACTS_METER_EVENT_NAME
+
+
+def test_catalog_price_with_wrong_amount_is_reported():
+    prices = _good_prices()
+    key = _catalog.current_plan("professional").lookup_key("month")
+    prices[key] = [_price("price_wrong", amount=14900, recurring={"interval": "month", "usage_type": "licensed"})]
+    problems, _ = pf.check_prices(FakeStripe(prices=prices))
+    assert any(key in p and "catalog says 19900" in p for p in problems)

@@ -816,17 +816,26 @@ class Company(db.Model):
         return len(ids)
 
     @property
+    def effective_seat_limit(self):
+        """Seat limit from the plan resolver (``None`` = unlimited).
+
+        Internal owner and managed workspaces are unlimited whatever is stored
+        in ``max_team_members``; linked workspaces use the paying account's.
+        """
+        from services import entitlements
+        return entitlements.seat_limit(self.id)
+
+    @property
     def team_seats_available(self):
-        """Remaining seats. ``None`` means unlimited (Professional/Enterprise)."""
-        if self.max_team_members is None:
-            return None
-        return max(0, self.max_team_members - self.team_member_count)
+        """Remaining seats across the account. ``None`` means unlimited."""
+        from services import entitlements
+        left = entitlements.seats_available(self.id)
+        return None if left is None else max(0, left)
 
     def can_add_team_member(self) -> bool:
-        """True if a new user can be added without exceeding ``max_team_members``."""
-        if self.max_team_members is None:
-            return True
-        return self.team_member_count < self.max_team_members
+        """True if a new user can be added without exceeding the plan's seats."""
+        left = self.team_seats_available
+        return left is None or left > 0
 
     # ── Secret helpers ──────────────────────────────────────────────────────
     def set_secret(self, key_or_provider, key_or_value=None, value=None):
@@ -3687,6 +3696,29 @@ class CompanyPlanPolicy(db.Model):
     company_id  = db.Column(db.Integer, db.ForeignKey("company.id", ondelete="CASCADE"), primary_key=True)
     plan_source = db.Column(db.String(32), nullable=False, default="self_serve")
     created_at  = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    # Linked workspace (Business/Agency): entitlements and limits come from the
+    # paying workspace; seats and contacts are counted across the account.
+    billing_parent_company_id = db.Column(db.Integer, db.ForeignKey("company.id", ondelete="SET NULL"),
+                                          nullable=True, index=True)
+
+
+class TenantUsageCounter(db.Model):
+    """Monthly third-party usage per workspace (AI requests, SMS, voice, email).
+
+    Written by ``services.entitlements.record_usage``; checked against plan
+    allowances from ``services.plans``. Internal owner tenants are tracked but
+    never capped.
+    """
+    __tablename__ = "tenant_usage_counter"
+    __table_args__ = (db.UniqueConstraint("company_id", "metric", "period", name="uq_tenant_usage_counter"),)
+
+    id            = db.Column(db.Integer, primary_key=True)
+    company_id    = db.Column(db.Integer, db.ForeignKey("company.id", ondelete="CASCADE"), nullable=False, index=True)
+    metric        = db.Column(db.String(40), nullable=False)
+    period        = db.Column(db.String(7), nullable=False)
+    quantity      = db.Column(db.BigInteger, nullable=False, default=0)
+    blocked_count = db.Column(db.BigInteger, nullable=False, default=0)
+    updated_at    = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
 
 class BillingEventCursor(db.Model):

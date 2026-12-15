@@ -34,11 +34,11 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
+from services import plans as catalog  # noqa: E402
 from services.stripe_billing import (  # noqa: E402
     ADDITIONAL_ACCOUNT_LOOKUP_KEY,
     CONTACTS_USAGE_LOOKUP_KEY,
     SETUP_FEE_LOOKUP_KEY,
-    TIER_BY_LOOKUP_KEY,
 )
 
 # Every event type saas_mgmt.stripe_webhook acts on.
@@ -52,12 +52,26 @@ REQUIRED_EVENTS = {
 }
 
 LICENSED_MONTHLY = ("recurring", "month", "licensed")
+
+
+def _catalog_shape(ref):
+    if ref.kind == "onboarding":
+        return ("one_time", None, None)
+    return ("recurring", ref.interval, "licensed")
+
+
+# Every price in the versioned catalog (current + legacy) plus the legacy
+# add-ons that grandfathered subscriptions still carry.
 EXPECTED_SHAPE = {
-    **{k: LICENSED_MONTHLY for k in TIER_BY_LOOKUP_KEY},
+    **{k: _catalog_shape(ref) for k, ref in catalog.PRICE_INDEX.items()},
     ADDITIONAL_ACCOUNT_LOOKUP_KEY: LICENSED_MONTHLY,
     CONTACTS_USAGE_LOOKUP_KEY: ("recurring", "month", "metered"),
     SETUP_FEE_LOOKUP_KEY: ("one_time", None, None),
 }
+# Amounts must equal the catalog (what the website shows). Legacy amounts are
+# not checked: grandfathered prices are whatever customers contracted for.
+EXPECTED_AMOUNT = {k: ref.amount_cents for k, ref in catalog.PRICE_INDEX.items()
+                   if ref.plan.version == catalog.CURRENT_VERSION}
 
 
 def _get(obj, key, default=None):
@@ -95,6 +109,9 @@ def check_prices(stripe) -> tuple[list[str], dict]:
         shape = price_shape(price)
         if shape != expected:
             problems.append(f"{lookup_key}: price {price.id} is {shape}, expected {expected}")
+        want = EXPECTED_AMOUNT.get(lookup_key)
+        if want is not None and _get(price, "unit_amount") != want:
+            problems.append(f"{lookup_key}: price {price.id} is {_get(price, 'unit_amount')} cents, catalog says {want}")
         found[lookup_key] = {"price": price.id, "currency": _get(price, "currency"),
                              "unit_amount": _get(price, "unit_amount"), "shape": "/".join(str(s) for s in shape if s),
                              "meter": _get(_get(price, "recurring"), "meter")}

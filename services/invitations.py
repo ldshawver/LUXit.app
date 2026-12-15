@@ -44,9 +44,8 @@ def pending_invitations(company_id):
 
 
 def _seats_left(company) -> int | None:
-    if company.max_team_members is None:
-        return None
-    return company.max_team_members - company.team_member_count - len(pending_invitations(company.id))
+    from services import entitlements
+    return entitlements.seats_available(company.id, pending=len(pending_invitations(company.id)))
 
 
 def _role_level(role) -> int:
@@ -94,7 +93,7 @@ def create_invitation(company, inviter, email, role=DEFAULT_ROLE):
     seats = _seats_left(company)
     if seats is not None and seats <= 0:
         raise InvitationError(
-            f"Team seat limit reached ({company.max_team_members}). Upgrade your plan to invite more people."
+            f"Team seat limit reached ({company.effective_seat_limit}). Upgrade your plan to invite more people."
         )
 
     token = secrets.token_urlsafe(32)
@@ -135,8 +134,7 @@ def accept(invitation, user):
 
     access = UserCompanyAccess.query.filter_by(user_id=user.id, company_id=company.id).first()
     already_member = bool(access and access.is_active)
-    if not already_member and company.max_team_members is not None \
-            and company.team_member_count >= company.max_team_members:
+    if not already_member and not company.can_add_team_member():
         raise InvitationError("This workspace has no free seats. Ask its owner to upgrade the plan.")
 
     if access is None:

@@ -243,10 +243,24 @@ def api_create_checkout_session():
     try:
         from services.stripe_billing import create_checkout_session
         body = request.get_json() or {}
+        if get_internal_owner_grant(company.id) is not None:
+            return jsonify({"success": False, "code": "INTERNAL_OWNER",
+                            "error": "This workspace holds a permanent internal owner license; no subscription is needed."}), 409
+        if company.stripe_subscription_id and (company.billing_status or "") in ("active", "trialing", "grace_period"):
+            return jsonify({"success": False, "code": "ALREADY_SUBSCRIBED",
+                            "error": "This workspace already has a subscription. Use change plan instead."}), 409
+        from services import plans as catalog
+        plan = catalog.current_plan(str(body.get("plan") or "").strip().lower())
+        interval = str(body.get("interval") or "month").strip().lower()
+        if plan is None or plan.monthly_cents is None or interval not in catalog.INTERVALS:
+            return jsonify({"success": False, "error": "Choose a plan (essentials, professional, business, agency) "
+                                                       "and interval (month or year)."}), 400
         session = create_checkout_session(
-            body.get("lookup_key") or "luxit_starter_monthly",
+            plan.lookup_key(interval),
             company_id=company.id,
             user_id=current_user.id,
+            extra_seats=int(body.get("extra_seats") or 0),
+            include_onboarding=bool(body.get("include_onboarding", False)),
         )
         return jsonify({"success": True, "url": getattr(session, "url", None), "id": getattr(session, "id", None)})
     except Exception as exc:
@@ -523,3 +537,18 @@ def api_global_internal_owner_license(company_id):
         return jsonify({"success": False, "error": str(exc)}), 400
     return jsonify({"success": True, "changed": changed, "grant": _owner_grant_to_dict(grant),
                     "entitlements": entitlements_snapshot(company_id)})
+
+
+# ── Plan catalog (public) ────────────────────────────────────────────────────
+
+@license_bp.route("/api/plans")
+def api_plans():
+    """Current public plan catalog (prices, limits, accepted features).
+
+    The website, in-app billing page, PWA and native app all read this, so
+    prices are defined only in services/plans.py.
+    """
+    from services.plans import public_catalog
+    resp = jsonify({"success": True, "catalog": public_catalog()})
+    resp.headers["Cache-Control"] = "public, max-age=300"
+    return resp
