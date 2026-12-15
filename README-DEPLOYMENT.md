@@ -199,7 +199,7 @@ After deployment, you can access the application at:
 
 **Default admin credentials:**
 - Username: `admin`
-- Password: `admin123`
+- Password: the value of `LUX_ADMIN_PASSWORD` at install time
 
 **⚠️ Important: Change the default password immediately after first login!**
 

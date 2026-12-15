@@ -99,7 +99,7 @@ import bcrypt
 app = create_app()
 with app.app_context():
     u = User(email='luke@adiken.com', username='admin', is_active=True)
-    u.set_password('Luxit2026!')
+    u.set_password(__import__('os').environ['LUX_ADMIN_PASSWORD'])
     db.session.add(u); db.session.commit()
     print('Admin created')
 "

@@ -2069,23 +2069,51 @@ def delete_company(company_id):
         logger.error(f"Delete company error: {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
 
+def _activate_company_for_current_user(company_id, via):
+    """Make ``company_id`` the current user's active workspace, if they may.
+
+    Members may only switch to workspaces where they hold an ACTIVE membership.
+    Platform admins may enter any active workspace (support access); that entry
+    creates a viewer membership as before and is written to the security audit
+    trail. Unknown, inactive and not-a-member all return the same 404 so the
+    endpoint cannot be used to discover other tenants.
+
+    Returns ``(company, None)`` on success or ``(None, flask_response)``.
+    """
+    from models import UserCompanyAccess
+    from services import security_audit
+    try:
+        company_id = int(company_id)
+    except (TypeError, ValueError):
+        return None, (jsonify({'success': False, 'error': 'company_id must be an integer'}), 400)
+    not_found = (jsonify({'success': False, 'error': 'Workspace not found'}), 404)
+    company = db.session.get(Company, company_id)
+    if company is None or not company.is_active:
+        return None, not_found
+    access = UserCompanyAccess.query.filter_by(user_id=current_user.id, company_id=company_id).first()
+    has_membership = access is not None and getattr(access, 'is_active', True) is not False
+    if not has_membership:
+        if not getattr(current_user, 'is_admin', False):
+            security_audit.record('workspace_switch', outcome='denied', company_id=company_id,
+                                  detail={'via': via, 'reason': 'not_a_member'})
+            return None, not_found
+        if access is None:
+            current_user.ensure_company_access(company_id, 'viewer')
+        security_audit.record('platform_admin_workspace_entry', company_id=company_id,
+                              detail={'via': via, 'role': 'viewer'})
+    current_user.set_default_company(company_id)
+    db.session.commit()
+    return company, None
+
+
 @main_bp.route('/companies/switch/<int:company_id>', methods=['POST'])
 @login_required
 def switch_company(company_id):
     """Switch the user's default company"""
-    try:
-        company = Company.query.get_or_404(company_id)
-        
-        if not company.is_active:
-            return jsonify({'success': False, 'error': 'Company is not active'}), 400
-        
-        current_user.ensure_company_access(company_id, 'viewer')
-        current_user.set_default_company(company_id)
-        
-        return jsonify({'success': True, 'company_name': company.name})
-    except Exception as e:
-        logger.error(f"Error switching company: {e}")
-        return jsonify({'success': False, 'error': str(e)}), 500
+    company, error = _activate_company_for_current_user(company_id, via="companies_switch")
+    if error:
+        return error
+    return jsonify({'success': True, 'company_name': company.name})
 
 @main_bp.route('/contacts')
 @login_required
@@ -6878,15 +6906,9 @@ def set_default_company():
         if not company_id:
             return jsonify({'success': False, 'error': 'company_id required'}), 400
         
-        company = db.session.get(Company, company_id)
-        if not company:
-            return jsonify({'success': False, 'error': 'Company not found'}), 404
-        
-        if not company.is_active:
-            return jsonify({'success': False, 'error': 'Company is not active'}), 400
-        
-        current_user.ensure_company_access(company_id, 'viewer')
-        current_user.set_default_company(company_id)
+        company, error = _activate_company_for_current_user(company_id, via="set_default_company")
+        if error:
+            return error
         return jsonify({'success': True, 'company': company.name})
     except Exception as e:
         logger.error(f"Set default company error: {e}")

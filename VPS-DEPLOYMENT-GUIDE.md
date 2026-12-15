@@ -88,7 +88,7 @@ systemctl restart email-marketing nginx
 
 **Default login:**
 - Username: `admin`
-- Password: `admin123`
+- Password: the value of `LUX_ADMIN_PASSWORD` at install time
 
 ## 📊 Service Management
 
