@@ -98,6 +98,8 @@ def _grant_license_if_paying(company, actor):
     from services.license_service import PHONE_PWA_FEATURE, _ensure_license, get_company_license, log_license_event
     if entitlements.is_free_plan(company.id):
         return "free_plan"
+    if not entitlements.has_plan_feature(company.id, "phone_pwa"):
+        return "plan_excludes_phone"
     existing = get_company_license(company.id, PHONE_PWA_FEATURE)
     if existing is not None:
         return existing.status

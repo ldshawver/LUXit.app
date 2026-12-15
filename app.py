@@ -516,6 +516,12 @@ def create_app() -> Flask:
     app.register_blueprint(saas_bp)
     app.register_blueprint(license_bp)
     app.register_blueprint(stripe_webhook_bp)
+
+    @app.context_processor
+    def _inject_plan_catalog():
+        # One plan catalog for every template (marketing pages, billing page).
+        from services.plans import public_catalog
+        return {"luxit_plan_catalog": public_catalog()}
     app.register_blueprint(marketing_api_bp)
     app.register_blueprint(segment_api_bp)
     try:

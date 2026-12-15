@@ -1810,10 +1810,12 @@ def add_company():
         if logo_path:
             company.logo_path = logo_path
         
+        from services.tenant_context import resolve_active_company
+        parent_company = resolve_active_company(current_user)
         db.session.add(company)
         db.session.flush()
         from services.entitlements import apply_new_workspace_policy
-        apply_new_workspace_policy(company, current_user)
+        apply_new_workspace_policy(company, current_user, parent_company=parent_company)
 
         existing_count = len(current_user.get_all_companies())
         is_first = existing_count == 0
@@ -2409,33 +2411,51 @@ def readiness_check():
     return jsonify(payload), 200 if ready else 503
 
 
+def _billing_page_context():
+    """Everything the billing page shows, from the plan resolver and catalog."""
+    from services.tenant_context import resolve_active_company
+    from services.workspace_lifecycle import retention_days
+    from services import entitlements, plans as catalog
+    company = resolve_active_company(current_user)
+    ctx = {"company": company, "retention_days": retention_days(), "account_role": None}
+    if company is None:
+        return ctx
+    from saas_mgmt import _user_can_manage_billing
+    resolved = entitlements.resolve(company.id)
+    plan = catalog.plan_for_lookup_key(getattr(company, "stripe_price_lookup_key", None))
+    ctx.update(
+        account_role="platform_admin" if current_user.is_admin else current_user.get_company_role(company.id),
+        entitlement=resolved.as_dict(),
+        seats_used=entitlements.seats_used(company.id),
+        contacts_used=entitlements.contacts_used(company.id),
+        workspaces_used=len(entitlements.account_company_ids(company.id)),
+        usage={m: {"label": label, "used": entitlements.usage_this_period(company.id, m),
+                   "allowance": resolved.allowance(m)} for m, label in catalog.USAGE_METRICS.items()},
+        legacy_plan=bool(plan and plan.version == catalog.LEGACY_VERSION),
+        has_subscription=bool(company.stripe_subscription_id)
+        and (company.billing_status or "") in ("active", "trialing", "grace_period"),
+        can_manage_billing=_user_can_manage_billing(current_user, company),
+    )
+    chosen = catalog.current_plan(str(request.args.get("plan") or "").strip().lower())
+    interval = str(request.args.get("interval") or "month").strip().lower()
+    if chosen is not None and chosen.monthly_cents and interval in catalog.INTERVALS and not ctx["has_subscription"]:
+        ctx["intended_plan"] = {"key": chosen.key, "name": chosen.name, "interval": interval}
+    return ctx
+
+
 @main_bp.route('/app/billing')
 @main_bp.route('/billing')
 @login_required
 def billing_page():
-    """Customer-facing billing page: current plan, usage, upgrade buttons."""
-    company = None
-    if current_user.default_company_id:
-        company = db.session.get(Company, current_user.default_company_id)
-    if not company:
-        from models import UserCompanyAccess
-        access = UserCompanyAccess.query.filter_by(user_id=current_user.id).first()
-        if access:
-            company = db.session.get(Company, access.company_id)
-    from services.workspace_lifecycle import retention_days
-    account_role = None
-    if company is not None:
-        account_role = "platform_admin" if current_user.is_admin else current_user.get_company_role(company.id)
-    return render_template("billing/billing.html", company=company, retention_days=retention_days(),
-                           account_role=account_role)
+    """Customer-facing billing page: current plan, usage, plan picker."""
+    return render_template("billing/billing.html", **_billing_page_context())
 
 
 @main_bp.route('/billing/success')
 @login_required
 def billing_success():
     """Stripe Checkout success landing page."""
-    return render_template("billing/billing.html",
-                           company=db.session.get(Company, current_user.default_company_id) if current_user.default_company_id else None,
+    return render_template("billing/billing.html", **_billing_page_context(),
                            checkout_session_id=request.args.get("session_id"),
                            checkout_outcome="success")
 
@@ -2444,9 +2464,7 @@ def billing_success():
 @login_required
 def billing_cancel():
     """Stripe Checkout cancel landing page."""
-    return render_template("billing/billing.html",
-                           company=db.session.get(Company, current_user.default_company_id) if current_user.default_company_id else None,
-                           checkout_outcome="cancel")
+    return render_template("billing/billing.html", **_billing_page_context(), checkout_outcome="cancel")
 
 
 @main_bp.route('/segments/<int:segment_id>/refresh', methods=['POST'])
@@ -11971,7 +11989,7 @@ def add_user():
         return redirect(url_for('main.dashboard'))
     if request.method == 'POST':
         if company and not company.can_add_team_member():
-            flash(f'Team seat limit reached ({company.max_team_members}). Upgrade your plan '
+            flash(f'Team seat limit reached ({company.effective_seat_limit}). Upgrade your plan '
                   f'or add accounts at /app/billing before adding more users.', 'error')
             return redirect(url_for('main.manage_users'))
         try:

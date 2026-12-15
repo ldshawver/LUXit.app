@@ -16,11 +16,20 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Tier configuration
 # ---------------------------------------------------------------------------
-# lookup_key  →  (billing_tier, base_seats or None for unlimited)
+from services import plans as catalog
+
+# lookup_key  →  (billing_tier, base_seats or None for unlimited), for every
+# base price in the versioned catalog (current + legacy). Built from
+# services/plans.py so prices and limits are defined in exactly one place.
 TIER_BY_LOOKUP_KEY = {
-    "luxit_starter_monthly":      ("starter",      5),
-    "luxit_professional_monthly": ("professional", None),  # unlimited
+    ref.lookup_key: (ref.plan.key, ref.plan.seats)
+    for ref in catalog.PRICE_INDEX.values() if ref.kind == "base"
 }
+# Legacy keys that can no longer start a NEW subscription (grandfathered
+# customers keep them and manage changes in the Customer Portal).
+LEGACY_LOOKUP_KEYS = {k for k, ref in catalog.PRICE_INDEX.items() if ref.plan.version == catalog.LEGACY_VERSION}
+CATALOG_SEAT_LOOKUP_KEYS = {k for k, ref in catalog.PRICE_INDEX.items() if ref.kind == "seat"}
+CATALOG_ONBOARDING_LOOKUP_KEYS = {k for k, ref in catalog.PRICE_INDEX.items() if ref.kind == "onboarding"}
 
 # Per-account add-on: each unit grants one additional team seat.
 ADDITIONAL_ACCOUNT_LOOKUP_KEY = "luxit_additional_account_monthly"
@@ -49,12 +58,13 @@ NON_PRIMARY_LOOKUP_KEYS = {
     ADDITIONAL_ACCOUNT_LOOKUP_KEY,
     SETUP_FEE_LOOKUP_KEY,
     CONTACTS_USAGE_LOOKUP_KEY,
-}
+} | CATALOG_SEAT_LOOKUP_KEYS | CATALOG_ONBOARDING_LOOKUP_KEYS
 
 # All lookup keys we recognise — anything else is rejected at checkout.
 ALL_KNOWN_LOOKUP_KEYS = (
     set(TIER_BY_LOOKUP_KEY.keys())
     | {ADDITIONAL_ACCOUNT_LOOKUP_KEY, SETUP_FEE_LOOKUP_KEY, CONTACTS_USAGE_LOOKUP_KEY}
+    | CATALOG_SEAT_LOOKUP_KEYS | CATALOG_ONBOARDING_LOOKUP_KEYS
 )
 
 # Days of access after a failed invoice payment before the company is suspended.
@@ -135,7 +145,7 @@ def compute_seats_from_subscription(sub_obj: dict) -> Tuple[str, Optional[int], 
         price = item.get("price", {}) or {}
         lk = price.get("lookup_key")
         qty = item.get("quantity") or 1
-        if lk == ADDITIONAL_ACCOUNT_LOOKUP_KEY:
+        if lk == ADDITIONAL_ACCOUNT_LOOKUP_KEY or lk in CATALOG_SEAT_LOOKUP_KEYS:
             addon_seats += int(qty)
         elif lk in TIER_BY_LOOKUP_KEY:
             tier, seats = TIER_BY_LOOKUP_KEY[lk]
@@ -151,6 +161,30 @@ def compute_seats_from_subscription(sub_obj: dict) -> Tuple[str, Optional[int], 
     if base_seats is None:
         return base_tier, None, primary_lookup
     return base_tier, base_seats + addon_seats, primary_lookup
+
+
+def included_contacts_for_lookup_key(lookup_key: Optional[str]) -> Optional[int]:
+    """Included contacts for the plan behind a base lookup key (catalog, versioned)."""
+    plan = catalog.plan_for_lookup_key(lookup_key)
+    return plan.contacts if plan else None
+
+
+def apply_subscription_terms(company, primary_lookup_key: Optional[str], seats: Optional[int]) -> bool:
+    """Record the subscribed plan's terms on the company from the versioned catalog.
+
+    ``company.stripe_price_lookup_key`` is what the entitlement resolver reads,
+    so a later catalog version never changes this subscription's terms.
+    Returns False (and changes nothing) for unknown keys.
+    """
+    plan = catalog.plan_for_lookup_key(primary_lookup_key)
+    if plan is None:
+        return False
+    company.stripe_price_lookup_key = primary_lookup_key
+    company.billing_tier = plan.key
+    company.subscription_tier = plan.key
+    company.max_team_members = None if plan.seats is None else seats
+    company.included_contacts = plan.contacts
+    return True
 
 
 def included_contacts_for_tier(tier: Optional[str]) -> Optional[int]:
@@ -296,6 +330,8 @@ def create_checkout_session(
     cancel_url: Optional[str] = None,
     quantity: int = 1,
     include_setup_fee: bool = False,
+    extra_seats: int = 0,
+    include_onboarding: bool = False,
 ):
     """Create a Stripe Checkout Session in subscription mode.
 
@@ -324,12 +360,30 @@ def create_checkout_session(
             "luxit_contacts_usage_monthly is a metered usage price; it is "
             "added to the subscription automatically and cannot start its own"
         )
+    if lookup_key in NON_PRIMARY_LOOKUP_KEYS:
+        raise ValueError(f"{lookup_key} is an add-on and cannot start a subscription")
+    if lookup_key in LEGACY_LOOKUP_KEYS:
+        raise ValueError(f"{lookup_key} is a grandfathered price and is no longer sold")
+    extra_seats = int(extra_seats or 0)
+    if extra_seats < 0 or extra_seats > 500:
+        raise ValueError("extra_seats must be between 0 and 500")
 
+    ref = catalog.price_ref(lookup_key)
     stripe = get_stripe()
     price = resolve_price_by_lookup_key(lookup_key)
 
     line_items = [{"price": price.id, "quantity": int(quantity)}]
     setup_fee_included = False
+    onboarding_included = False
+    if extra_seats and ref is not None:
+        # Stripe can't mix billing intervals on one subscription, so the seat
+        # add-on uses the same interval as the plan.
+        seat_price = resolve_price_by_lookup_key(ref.plan.seat_lookup_key(ref.interval))
+        line_items.append({"price": seat_price.id, "quantity": extra_seats})
+    if include_onboarding and ref is not None and ref.plan.onboarding_lookup_key():
+        onboarding_price = resolve_price_by_lookup_key(ref.plan.onboarding_lookup_key())
+        line_items.append({"price": onboarding_price.id, "quantity": 1})
+        onboarding_included = True
 
     # Optionally attach the one-time setup fee as a second line item. Stripe
     # Checkout in subscription mode permits mixing a non-recurring price with
@@ -355,6 +409,11 @@ def create_checkout_session(
             # Authoritative flag the webhook reads to decide whether to mark
             # ``company.setup_fee_paid`` on checkout.session.completed.
             "include_setup_fee":  "true" if setup_fee_included else "false",
+            # Optional assisted onboarding (one-time); never mandatory.
+            "include_onboarding": "true" if onboarding_included else "false",
+            "pricing_version":    ref.plan.version if ref else "",
+            "billing_interval":   ref.interval if ref else "",
+            "extra_seats":        str(extra_seats),
         },
         # Carry the same metadata onto the resulting subscription so future
         # webhook events (sub.updated / sub.deleted) can reconcile too. The
@@ -366,6 +425,7 @@ def create_checkout_session(
                 "user_id":     str(user_id)    if user_id    is not None else "",
                 "lookup_key":  lookup_key,
                 "app":         "luxit",
+                "pricing_version": ref.plan.version if ref else "",
             },
         },
     }
@@ -376,6 +436,34 @@ def create_checkout_session(
 
     session = stripe.checkout.Session.create(**kwargs)
     return session
+
+
+def change_subscription_plan(subscription_id: str, new_lookup_key: str, extra_seats: int = 0):
+    """Swap the base plan (and seat add-on interval) on an existing subscription.
+
+    Stripe prorates the change; ``customer.subscription.updated`` then applies
+    the new catalog terms. The legacy contacts-usage item, if any, is kept.
+    """
+    ref = catalog.price_ref(new_lookup_key)
+    if ref is None or ref.kind != "base" or ref.plan.version != catalog.CURRENT_VERSION:
+        raise ValueError(f"{new_lookup_key} is not a current plan price")
+    stripe = get_stripe()
+    sub = stripe.Subscription.retrieve(subscription_id, expand=["items.data.price"])
+    items = []
+    for item in sub["items"]["data"]:
+        lk = (item.get("price") or {}).get("lookup_key")
+        if lk in TIER_BY_LOOKUP_KEY or lk in CATALOG_SEAT_LOOKUP_KEYS or lk == ADDITIONAL_ACCOUNT_LOOKUP_KEY:
+            items.append({"id": item["id"], "deleted": True})
+    items.append({"price": resolve_price_by_lookup_key(new_lookup_key).id, "quantity": 1})
+    if extra_seats:
+        items.append({"price": resolve_price_by_lookup_key(ref.plan.seat_lookup_key(ref.interval)).id,
+                      "quantity": int(extra_seats)})
+    return stripe.Subscription.modify(
+        subscription_id,
+        items=items,
+        proration_behavior="create_prorations",
+        metadata={"lookup_key": new_lookup_key, "pricing_version": ref.plan.version, "app": "luxit"},
+    )
 
 
 def create_billing_portal_session(customer_id: str, *, return_url: Optional[str] = None):

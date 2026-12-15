@@ -1,0 +1,41 @@
+{# Rendered from services/plans.py (public_catalog). Never hard-code prices here.
+   Only features that passed acceptance testing are listed (plans.FEATURES[*].accepted). #}
+{% set catalog = luxit_plan_catalog %}
+<div class="pricing-grid" data-pricing-version="{{ catalog.version }}">
+  {% for plan in catalog.plans %}
+  <div class="pricing-card scroll-reveal-flip delay-{{ loop.index if loop.index <= 3 else 3 }}{% if plan.key == 'professional' %} featured{% endif %}" data-plan="{{ plan.key }}">
+    {% if plan.key == 'professional' %}<span class="popular-badge">Most Popular</span>{% endif %}
+    <div class="pricing-tier">{{ plan.name }}</div>
+    <div class="pricing-name">{{ plan.audience }}</div>
+    {% if plan.custom_pricing %}
+      <div class="pricing-price">Contact&nbsp;Sales</div>
+      <div class="pricing-desc">Custom limits, integrations and support</div>
+    {% elif plan.monthly.cents == 0 %}
+      <div class="pricing-price">$0<span>/mo</span></div>
+      <div class="pricing-desc">No card required</div>
+    {% else %}
+      <div class="pricing-price">{{ plan.monthly.display }}<span>/mo</span></div>
+      <div class="pricing-desc">or {{ plan.annual.display }}/year (2 months free)</div>
+    {% endif %}
+    <ul class="pricing-features">
+      {% if not plan.custom_pricing %}
+      <li>{{ plan.seats }} {{ 'seat' if plan.seats == 1 else 'seats' }} included{% if plan.extra_seat.monthly_display %} &middot; extra seats {{ plan.extra_seat.monthly_display }}/mo{% endif %}</li>
+      <li>Up to {{ '{:,}'.format(plan.contacts) }} contacts</li>
+      <li>{{ plan.workspaces }} {{ 'workspace' if plan.workspaces == 1 else 'workspaces' }}</li>
+      {% endif %}
+      {% for feature in plan.features %}<li>{{ feature }}</li>{% endfor %}
+      {% if plan.onboarding %}<li>Optional assisted onboarding: {{ plan.onboarding.display }}</li>{% endif %}
+    </ul>
+    {% if plan.custom_pricing %}
+      <a href="/book-demo" class="pricing-btn secondary">Contact Sales</a>
+    {% elif plan.monthly.cents == 0 %}
+      <a href="/signup" class="pricing-btn secondary">Start free</a>
+    {% else %}
+      <a href="/signup?plan={{ plan.key }}&amp;interval=month" class="pricing-btn {{ 'primary' if plan.key == 'professional' else 'secondary' }}">Choose {{ plan.name }}</a>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+<p class="section-subtitle" style="margin-top:1.5rem;font-size:.9rem">
+  No setup fee. {% for note in catalog.notes %}{{ note }} {% endfor %}
+</p>

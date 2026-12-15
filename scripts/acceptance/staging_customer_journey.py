@@ -222,7 +222,7 @@ def journey(args, log) -> None:
     check(r.status_code == 201, f"opportunity: {r.status_code}")
     log(f"7 contact {contact_id} + deal")
 
-    r = owner.json("/api/stripe/create-checkout-session", {"lookup_key": "luxit_starter_monthly"})
+    r = owner.json("/api/stripe/create-checkout-session", {"plan": "essentials", "interval": "month"})
     if args.expect_stripe:
         url = (r.json() or {}).get("url", "") if r.status_code == 200 else ""
         check(url.startswith("https://checkout.stripe.com/"), f"checkout: {r.status_code} {r.text[:200]}")
@@ -231,8 +231,11 @@ def journey(args, log) -> None:
         check(r.status_code == 503, f"checkout without Stripe keys should be a clean 503, got {r.status_code}")
         log("8 checkout cleanly unavailable (no Stripe test keys)")
     check(owner.json("/api/stripe/create-checkout-session",
-                     {"lookup_key": "luxit_starter_monthly", "price_id": "price_free"}).status_code == 400,
+                     {"plan": "essentials", "price_id": "price_free"}).status_code == 400,
           "raw price id accepted")
+    check(owner.json("/api/stripe/create-checkout-session",
+                     {"lookup_key": "luxit_starter_monthly"}).status_code == 400,
+          "grandfathered price sold to a new customer")
 
     stranger, *_ = signup(args, secret, tag, "stranger")
     check(stranger.get(f"/api/contacts/{contact_id}/timeline").status_code in (403, 404), "cross-tenant timeline")

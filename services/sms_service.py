@@ -332,7 +332,20 @@ class SMSService:
             else:
                 send_kwargs['from_'] = from_phone
             message_obj = client.messages.create(**send_kwargs)
-            
+
+            try:
+                # Third-party usage tracking (BYO Twilio: tracked, not capped
+                # unless the plan sets an sms_segments allowance).
+                from services.entitlements import record_usage
+                segments = getattr(message_obj, "num_segments", None)
+                try:
+                    segments = int(segments)
+                except (TypeError, ValueError):
+                    segments = max(1, -(-len(message) // 153))
+                record_usage(company_id, "sms_segments", segments, commit=False)
+            except Exception:
+                logger.warning("SMS usage tracking failed", exc_info=True)
+
             logger.info(f"SMS sent successfully. SID: {message_obj.sid}")
             return {
                 'success': True,

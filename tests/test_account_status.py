@@ -74,7 +74,8 @@ def test_free_workspace(env):
     data = _get(app, ids["free_owner"]).get_json()
     assert data["workspace"]["id"] == ids["free"] and data["role"] == "owner"
     assert data["plan"] == {"source": "self_serve", "tier": "free", "billing_status": "none", "free": True,
-                            "grace_period_ends_at": None}
+                            "grace_period_ends_at": None, "plan_id": "v2026_12:free", "plan_name": "Free",
+                            "entitlement_source": "free", "workspaces": {"limit": 1, "used": 1}}
     assert data["seats"] == {"members": 1, "pending_invites": 0, "used": 1, "limit": 1}
     assert data["contacts"]["used"] == 3 and data["contacts"]["limit"] == 250
     assert data["features"]["ai"] is False and data["features"]["phone_sms"]["allowed"] is False

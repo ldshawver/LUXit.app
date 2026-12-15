@@ -12,6 +12,9 @@
 
 <form method="POST" novalidate>
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  {# Plan picked on the pricing page; validated server-side against the catalog. #}
+  <input type="hidden" name="plan" value="{{ (request.args.get('plan') or request.form.get('plan') or '')[:20] }}">
+  <input type="hidden" name="interval" value="{{ (request.args.get('interval') or request.form.get('interval') or '')[:10] }}">
   <div class="hp" aria-hidden="true">
     <label for="website">Leave this empty</label>
     <input id="website" name="website" type="text" tabindex="-1" autocomplete="off">

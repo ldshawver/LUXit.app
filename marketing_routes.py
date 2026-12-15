@@ -8,7 +8,9 @@ logger = logging.getLogger(__name__)
 
 marketing_bp = Blueprint('marketing', __name__, url_prefix='/m')
 
-VALID_PLANS = {'starter', 'professional', 'enterprise'}
+# License-request form plans: current catalog plans plus the legacy name that
+# old links may still send.
+VALID_PLANS = {'free', 'essentials', 'professional', 'business', 'agency', 'enterprise', 'starter'}
 
 
 @marketing_bp.context_processor

@@ -7,53 +7,9 @@
   <div class="section-header">
     <div class="section-label">Pricing</div>
     <h2 class="section-title">Plans That Scale With You</h2>
-    <p class="section-subtitle">From startups to enterprise. No hidden fees. Request access for a tailored rollout.</p>
+    <p class="section-subtitle">From independent professionals to agencies. Monthly or annual billing.</p>
   </div>
-  <div class="pricing-grid">
-    <div class="pricing-card scroll-reveal-flip delay-1">
-      <div class="pricing-tier">Starter</div>
-      <div class="pricing-name">Small Business</div>
-      <div class="pricing-price">$199<span>/mo</span></div>
-      <div class="pricing-desc">For growing teams</div>
-      <ul class="pricing-features">
-        <li>CRM &amp; unified contacts</li>
-        <li>Customer segmentation</li>
-        <li>Consent-aware SMS</li>
-        <li>LUX Connect calling</li>
-        <li>Core analytics</li>
-      </ul>
-      <button type="button" class="pricing-btn secondary" onclick="openLicenseModal('starter')">Request Access</button>
-    </div>
-    <div class="pricing-card featured scroll-reveal-flip delay-2">
-      <span class="popular-badge">Most Popular</span>
-      <div class="pricing-tier">Professional</div>
-      <div class="pricing-name">Agencies &amp; Teams</div>
-      <div class="pricing-price">$499<span>/mo</span></div>
-      <div class="pricing-desc">More contacts, more automation</div>
-      <ul class="pricing-features">
-        <li>Everything in Starter</li>
-        <li>Higher contact volume</li>
-        <li>Campaign automation</li>
-        <li>AI-assisted segments &amp; campaigns</li>
-        <li>Advanced analytics</li>
-        <li>Priority support</li>
-      </ul>
-      <button type="button" class="pricing-btn primary" onclick="openLicenseModal('professional')">Request Access</button>
-    </div>
-    <div class="pricing-card scroll-reveal-flip delay-3">
-      <div class="pricing-tier">Enterprise</div>
-      <div class="pricing-name">Custom</div>
-      <div class="pricing-price">Contact&nbsp;Sales</div>
-      <div class="pricing-desc">Custom scope and support</div>
-      <ul class="pricing-features">
-        <li>Everything in Professional</li>
-        <li>Custom volume</li>
-        <li>Custom integrations</li>
-        <li>Dedicated support</li>
-      </ul>
-      <button type="button" class="pricing-btn secondary" onclick="openLicenseModal('enterprise')">Contact Sales</button>
-    </div>
-  </div>
+  {% include "marketing/partials/pricing_cards.html" %}
 </section>
 
 {% include "marketing/partials/license_modal.html" %}

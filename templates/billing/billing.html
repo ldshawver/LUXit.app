@@ -22,166 +22,143 @@
       No billing account is associated with your user. Contact your administrator.
     </div>
   {% else %}
-    {# ── Current plan ─────────────────────────────────────────────────── #}
-    <div class="card mb-4">
+    {% set ent = entitlement %}
+    {% if intended_plan and can_manage_billing %}
+      <div class="alert alert-info" id="intended-plan" data-plan="{{ intended_plan.key }}" data-interval="{{ intended_plan.interval }}">
+        You picked <strong>{{ intended_plan.name }}</strong> ({{ 'annual' if intended_plan.interval == 'year' else 'monthly' }}).
+        <button class="btn btn-sm btn-primary ms-2" data-action="checkout" data-plan="{{ intended_plan.key }}">Continue to checkout</button>
+      </div>
+    {% endif %}
+    {# ── Current plan (from the unified entitlement resolver) ───────────── #}
+    <div class="card mb-4" id="current-plan" data-entitlement-source="{{ ent.source }}">
       <div class="card-body">
-        <div class="d-flex justify-content-between align-items-start flex-wrap">
+        <div class="d-flex justify-content-between align-items-start flex-wrap gap-3">
           <div>
             <div class="text-muted small text-uppercase">Current plan</div>
             <h3 class="mb-1">
-              {{ (company.billing_tier or company.subscription_tier or "free") | capitalize }}
+              {% if ent.source == 'internal_owner' %}Internal owner license
+              {% elif ent.source == 'managed' %}Managed account
+              {% elif ent.source == 'linked' %}{{ ent.plan_name }} (linked workspace)
+              {% elif ent.plan_name %}{{ ent.plan_name }}
+              {% else %}{{ (company.billing_tier or 'Custom') | capitalize }}{% endif %}
             </h3>
-            <div>
-              Status:
-              {% set s = company.billing_status or company.stripe_subscription_status or 'none' %}
-              <span class="badge
-                {%- if s == 'active' %} bg-success
-                {%- elif s == 'grace_period' %} bg-warning text-dark
-                {%- elif s in ('canceled','suspended') %} bg-danger
-                {%- else %} bg-secondary
-                {%- endif %}">{{ s }}</span>
-              {% if company.cancel_at_period_end %}
-                <span class="badge bg-warning text-dark ms-2">Cancels at period end</span>
+            {% if ent.source == 'internal_owner' %}
+              <div class="small text-success">Permanent, complimentary. Every feature, no seat or contact limits,
+                no subscription or payment method required.</div>
+            {% elif ent.source == 'linked' %}
+              <div class="small text-muted">Billed through the account's main workspace.</div>
+            {% else %}
+              <div>
+                Status:
+                {% set s = company.billing_status or company.stripe_subscription_status or 'none' %}
+                <span class="badge
+                  {%- if s == 'active' %} bg-success
+                  {%- elif s == 'grace_period' %} bg-warning text-dark
+                  {%- elif s in ('canceled','suspended') %} bg-danger
+                  {%- else %} bg-secondary
+                  {%- endif %}">{{ s }}</span>
+                {% if company.cancel_at_period_end %}
+                  <span class="badge bg-warning text-dark ms-2">Cancels at period end</span>
+                {% endif %}
+              </div>
+              {% if legacy_plan %}
+                <div class="small text-muted mt-1">You're on grandfathered pricing. Your price and terms stay the same
+                  unless you choose a different plan.</div>
               {% endif %}
-            </div>
-            {% if company.current_period_end %}
-              <div class="small text-muted mt-1">
-                Renews on {{ company.current_period_end.strftime('%Y-%m-%d') }}
-              </div>
-            {% endif %}
-            {% if company.grace_period_ends_at %}
-              <div class="small text-warning mt-1">
-                Payment failed — grace period ends {{ company.grace_period_ends_at.strftime('%Y-%m-%d') }}
-              </div>
-            {% endif %}
-          </div>
-          <div class="text-end">
-            <div class="text-muted small text-uppercase">Setup fee</div>
-            <h5 class="mb-1">
-              {% if company.setup_fee_paid %}
-                <span class="badge bg-success">Paid</span>
-              {% else %}
-                <span class="badge bg-warning text-dark">Due on first checkout</span>
+              {% if company.current_period_end %}
+                <div class="small text-muted mt-1">Renews on {{ company.current_period_end.strftime('%Y-%m-%d') }}</div>
               {% endif %}
-            </h5>
-            {% if company.setup_fee_paid and company.setup_fee_paid_at %}
-              <div class="small text-muted">
-                Charged {{ company.setup_fee_paid_at.strftime('%Y-%m-%d') }}
-              </div>
+              {% if company.grace_period_ends_at %}
+                <div class="small text-warning mt-1">
+                  Payment failed — grace period ends {{ company.grace_period_ends_at.strftime('%Y-%m-%d') }}
+                </div>
+              {% endif %}
             {% endif %}
           </div>
           <div class="text-end">
             <div class="text-muted small text-uppercase">Team seats</div>
-            <h3 class="mb-1">
-              {{ company.team_member_count }}
-              {% if company.max_team_members is not none %}
-                / {{ company.max_team_members }}
-              {% else %}
-                / ∞
-              {% endif %}
-            </h3>
-            {% if company.team_seats_available is not none %}
-              <div class="small text-muted">{{ company.team_seats_available }} seats left</div>
-            {% else %}
-              <div class="small text-muted">Unlimited seats</div>
-            {% endif %}
+            <h3 class="mb-1" id="seat-usage">{{ seats_used }} / {{ ent.seats if ent.seats is not none else '∞' }}</h3>
+          </div>
+          <div class="text-end">
+            <div class="text-muted small text-uppercase">Contacts</div>
+            <h3 class="mb-1" id="contact-usage">{{ '{:,}'.format(contacts_used) }} /
+              {{ '{:,}'.format(ent.contacts) if ent.contacts is not none else '∞' }}</h3>
+          </div>
+          <div class="text-end">
+            <div class="text-muted small text-uppercase">Workspaces</div>
+            <h3 class="mb-1">{{ workspaces_used }} / {{ ent.workspaces if ent.workspaces is not none else '∞' }}</h3>
           </div>
         </div>
-      </div>
-    </div>
-
-    {# ── Contact usage ────────────────────────────────────────────────── #}
-    <div class="card mb-4">
-      <div class="card-body">
-        <h5 class="card-title mb-3">Contact usage</h5>
-        <div class="row text-center">
-          <div class="col">
-            <div class="text-muted small text-uppercase">Used</div>
-            <h4 class="mb-0">{{ company.contacts_used or 0 }}</h4>
-          </div>
-          <div class="col">
-            <div class="text-muted small text-uppercase">Included</div>
-            <h4 class="mb-0">
-              {% if company.included_contacts is not none %}
-                {{ company.included_contacts }}
-              {% else %}—{% endif %}
-            </h4>
-          </div>
-          <div class="col">
-            <div class="text-muted small text-uppercase">Overage</div>
-            <h4 class="mb-0">
-              <span class="badge {% if (company.contacts_overage or 0) > 0 %}bg-warning text-dark{% else %}bg-secondary{% endif %}">
-                {{ company.contacts_overage or 0 }}
-              </span>
-            </h4>
-          </div>
+        {% if usage %}
+        <div class="small text-muted mt-3" id="usage-allowances">
+          This month:
+          {% for metric, u in usage.items() %}
+            {{ u.label }} {{ '{:,}'.format(u.used) }}{% if u.allowance is not none %} of {{ '{:,}'.format(u.allowance) }}{% endif %}{% if not loop.last %} &middot; {% endif %}
+          {% endfor %}
         </div>
-        {% if company.last_usage_reported_at %}
-          <div class="small text-muted mt-2">
-            Last reported {{ company.last_reported_contact_usage or 0 }}
-            on {{ company.last_usage_reported_at.strftime('%Y-%m-%d %H:%M') }} UTC
-          </div>
-        {% else %}
-          <div class="small text-muted mt-2">No usage records reported yet.</div>
         {% endif %}
       </div>
     </div>
 
-    {# ── Actions ─────────────────────────────────────────────────────── #}
-    <div class="card">
+    {% if ent.source not in ('internal_owner', 'managed', 'linked') and can_manage_billing %}
+    {# ── Plans (rendered from services/plans.py) ──────────────────────── #}
+    <div class="card" id="plan-picker">
       <div class="card-body">
-        <h5 class="card-title mb-3">Manage subscription</h5>
-        <ul class="small text-muted mb-3 ps-3">
-          <li>Starter — $199/month (includes 5 seats)</li>
-          <li>Professional — $499/month (unlimited seats, all 11 AI agents)</li>
-          <li>Setup &amp; Onboarding Fee — one-time charge on initial checkout</li>
-          <li>Additional Account License — $25/account/month (managed in portal)</li>
-        </ul>
-        <div class="d-flex flex-wrap gap-2">
-          {# data-include-setup-fee tells the JS to ask the backend to
-             attach the one-time setup fee. The backend will silently drop
-             it if company.setup_fee_paid is already true, so this is
-             advisory only. #}
-          {% set needs_setup = not company.setup_fee_paid %}
-          {% if not company.stripe_subscription_id %}
-            <button class="btn btn-primary"
-                    data-lookup="luxit_starter_monthly"
-                    data-action="checkout"
-                    data-include-setup-fee="{{ 'true' if needs_setup else 'false' }}">
-              Subscribe — Starter ($199/mo, 5 seats{% if needs_setup %} + setup fee{% endif %})
-            </button>
-            <button class="btn btn-primary"
-                    data-lookup="luxit_professional_monthly"
-                    data-action="checkout"
-                    data-include-setup-fee="{{ 'true' if needs_setup else 'false' }}">
-              Subscribe — Professional ($499/mo, unlimited{% if needs_setup %} + setup fee{% endif %})
-            </button>
-          {% else %}
-            {% if (company.billing_tier or '') != 'professional' %}
-              <button class="btn btn-success"
-                      data-lookup="luxit_professional_monthly"
-                      data-action="checkout"
-                      data-include-setup-fee="{{ 'true' if needs_setup else 'false' }}">
-                Upgrade to Professional
-              </button>
-            {% endif %}
-            {% if (company.billing_tier or '') == 'starter' %}
-              {# Seat add-ons must be applied to the existing subscription —
-                 we route the user through the Customer Portal so Stripe
-                 mutates subscription_item quantity rather than creating a
-                 second standalone subscription. #}
-              <button class="btn btn-outline-primary" data-action="portal">
-                Add team seats (manage in portal)
-              </button>
-            {% endif %}
-            <button class="btn btn-secondary" data-action="portal">
-              Manage billing &amp; invoices
-            </button>
+        <div class="d-flex justify-content-between align-items-center flex-wrap mb-3">
+          <h5 class="card-title mb-0">{% if has_subscription %}Change plan{% else %}Choose a plan{% endif %}</h5>
+          <div class="btn-group btn-group-sm" role="group" aria-label="Billing interval">
+            <input type="radio" class="btn-check" name="interval" id="interval-month" value="month" checked>
+            <label class="btn btn-outline-secondary" for="interval-month">Monthly</label>
+            <input type="radio" class="btn-check" name="interval" id="interval-year" value="year">
+            <label class="btn btn-outline-secondary" for="interval-year">Annual (2 months free)</label>
+          </div>
+        </div>
+        <div class="row g-3">
+          {% for plan in luxit_plan_catalog.plans if not plan.custom_pricing and plan.monthly.cents %}
+          <div class="col-md-6 col-lg-3">
+            <div class="border rounded p-3 h-100 {% if ent.plan_id == plan.plan_id %}border-success{% endif %}">
+              <div class="fw-semibold">{{ plan.name }}</div>
+              <div class="fs-4" data-price-month>{{ plan.monthly.display }}<span class="fs-6 text-muted">/mo</span></div>
+              <div class="fs-4 d-none" data-price-year>{{ plan.annual.display }}<span class="fs-6 text-muted">/yr</span></div>
+              <ul class="small text-muted ps-3 mb-2">
+                <li>{{ plan.seats }} seats &middot; extra {{ plan.extra_seat.monthly_display }}/mo</li>
+                <li>{{ '{:,}'.format(plan.contacts) }} contacts</li>
+                <li>{{ plan.workspaces }} workspace{{ '' if plan.workspaces == 1 else 's' }}</li>
+              </ul>
+              {% if ent.plan_id == plan.plan_id %}
+                <span class="badge bg-success">Current plan</span>
+              {% else %}
+                <button class="btn btn-sm btn-primary w-100" data-action="{{ 'change-plan' if has_subscription else 'checkout' }}"
+                        data-plan="{{ plan.key }}">{{ 'Switch to' if has_subscription else 'Choose' }} {{ plan.name }}</button>
+              {% endif %}
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+        <div class="row g-2 align-items-center mt-3">
+          <div class="col-auto"><label for="extra-seats" class="col-form-label small">Extra seats</label></div>
+          <div class="col-auto"><input id="extra-seats" type="number" min="0" max="500" value="0" class="form-control form-control-sm" style="width:6rem"></div>
+          {% if not has_subscription %}
+          <div class="col-auto form-check ms-2">
+            <input class="form-check-input" type="checkbox" id="include-onboarding">
+            <label class="form-check-label small" for="include-onboarding">Add optional assisted onboarding (one-time)</label>
+          </div>
           {% endif %}
         </div>
+        <p class="small text-muted mt-2 mb-0">No setup fee. Messaging is billed by your own Twilio account.
+          Downgrades are refused if you're above the new plan's seats or contacts; nothing is deleted.</p>
+        {% if has_subscription %}
+        <button class="btn btn-secondary mt-3" data-action="portal">Manage billing &amp; invoices</button>
+        {% endif %}
         <div id="billing-error" class="text-danger small mt-3" style="display:none;"></div>
       </div>
     </div>
+    {% elif has_subscription and can_manage_billing %}
+    <div class="card"><div class="card-body">
+      <button class="btn btn-secondary" data-action="portal">Manage billing &amp; invoices</button>
+      <div id="billing-error" class="text-danger small mt-3" style="display:none;"></div>
+    </div></div>
+    {% endif %}
   {% endif %}
 
   {% if company %}
@@ -246,17 +223,52 @@
     return data;
   }
 
+  function interval() {
+    const el = document.querySelector("input[name='interval']:checked");
+    return el ? el.value : "month";
+  }
+  function extraSeats() {
+    const el = document.getElementById("extra-seats");
+    return el ? Math.max(0, parseInt(el.value || "0", 10) || 0) : 0;
+  }
+  document.querySelectorAll("input[name='interval']").forEach(r => r.addEventListener("change", () => {
+    const year = interval() === "year";
+    document.querySelectorAll("[data-price-month]").forEach(e => e.classList.toggle("d-none", year));
+    document.querySelectorAll("[data-price-year]").forEach(e => e.classList.toggle("d-none", !year));
+  }));
+
+  const intended = document.getElementById("intended-plan");
+  if (intended && intended.dataset.interval === "year") {
+    const y = document.getElementById("interval-year");
+    if (y) { y.checked = true; y.dispatchEvent(new Event("change")); }
+  }
+
   document.querySelectorAll("[data-action='checkout']").forEach(btn => {
     btn.addEventListener("click", async () => {
       btn.disabled = true;
       try {
+        const onboarding = document.getElementById("include-onboarding");
         const data = await postJSON("/api/stripe/create-checkout-session", {
-          lookup_key:        btn.dataset.lookup,
-          company_id:        companyId,
-          include_setup_fee: btn.dataset.includeSetupFee === "true",
+          plan:               btn.dataset.plan,
+          interval:           interval(),
+          extra_seats:        extraSeats(),
+          include_onboarding: !!(onboarding && onboarding.checked),
+          company_id:         companyId,
         });
         if (data.url) window.location.href = data.url;
         else showError("No checkout URL returned.");
+      } catch (e) { showError(e.message); }
+      finally { btn.disabled = false; }
+    });
+  });
+
+  document.querySelectorAll("[data-action='change-plan']").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (!window.confirm("Switch to " + btn.dataset.plan + "? Stripe prorates the difference.")) return;
+      btn.disabled = true;
+      try {
+        await postJSON("/api/stripe/change-plan", {plan: btn.dataset.plan, interval: interval(), extra_seats: extraSeats()});
+        window.location.reload();
       } catch (e) { showError(e.message); }
       finally { btn.disabled = false; }
     });

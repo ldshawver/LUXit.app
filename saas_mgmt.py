@@ -538,6 +538,20 @@ def create_checkout_session():
     lookup_key       = (body.get("lookup_key") or "").strip()
     company_id       = body.get("company_id")
     user_id          = body.get("user_id") or current_user.id
+    # Preferred input: {"plan": "professional", "interval": "month"|"year"};
+    # resolved to the current catalog version's lookup key server-side.
+    if not lookup_key and body.get("plan"):
+        from services import plans as _catalog
+        _plan = _catalog.current_plan(str(body.get("plan")).strip().lower())
+        _interval = str(body.get("interval") or "month").strip().lower()
+        if _plan is None or _plan.monthly_cents is None or _interval not in _catalog.INTERVALS:
+            return jsonify({"error": "unknown plan or interval"}), 400
+        lookup_key = _plan.lookup_key(_interval)
+    try:
+        extra_seats = int(body.get("extra_seats") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "extra_seats must be an integer"}), 400
+    include_onboarding = bool(body.get("include_onboarding", False))
     # Optional: include the one-time setup fee as a second line item. The
     # frontend may request it but the server is the final authority — if the
     # company already paid the setup fee we silently drop the request.
@@ -569,6 +583,13 @@ def create_checkout_session():
         return jsonify({"error": "company not found"}), 404
     if not _user_can_manage_billing(current_user, company):
         return jsonify({"error": "forbidden"}), 403
+    from services.license_service import get_internal_owner_grant
+    if get_internal_owner_grant(company.id) is not None:
+        return jsonify({"error": "This workspace holds a permanent internal owner license; no subscription is needed.",
+                        "code": "INTERNAL_OWNER"}), 409
+    if company.stripe_subscription_id and (company.billing_status or "") in ("active", "trialing", "grace_period"):
+        return jsonify({"error": "This workspace already has a subscription. Use change plan instead.",
+                        "code": "ALREADY_SUBSCRIBED", "change_plan_url": "/api/stripe/change-plan"}), 409
 
     # Server-side guard: if this company has already paid the one-time setup
     # fee, never attach it again, no matter what the frontend asks for.
@@ -582,6 +603,8 @@ def create_checkout_session():
             customer_id=company.stripe_customer_id or None,
             customer_email=getattr(current_user, "email", None) if not company.stripe_customer_id else None,
             include_setup_fee=apply_setup_fee,
+            extra_seats=extra_seats,
+            include_onboarding=include_onboarding,
         )
     except RuntimeError as exc:
         logger.error("Stripe checkout failed (config): %s", exc)
@@ -608,7 +631,75 @@ def create_checkout_session():
         "session_id":        getattr(session, "id", None),
         "lookup_key":        lookup_key,
         "include_setup_fee": apply_setup_fee,
+        "extra_seats":       extra_seats,
+        "include_onboarding": include_onboarding,
     }), 200
+
+
+@stripe_webhook_bp.route("/api/stripe/change-plan", methods=["POST"])
+@login_required
+def change_plan():
+    """Upgrade/downgrade an existing subscription to a current catalog plan.
+
+    Request JSON: ``{"plan": "business", "interval": "month"|"year", "extra_seats": 0}``.
+    Stripe prorates; ``customer.subscription.updated`` then applies the new
+    terms. Downgrades below current usage are refused (nothing is deleted).
+    """
+    from models import Company
+    from services import entitlements, plans as _catalog
+    from services.stripe_billing import change_subscription_plan
+
+    body = request.get_json(silent=True) or {}
+    for forbidden in ("price_id", "price", "amount", "unit_amount", "lookup_key"):
+        if forbidden in body:
+            return jsonify({"error": "send plan and interval only", "field": forbidden}), 400
+    plan = _catalog.current_plan(str(body.get("plan") or "").strip().lower())
+    interval = str(body.get("interval") or "month").strip().lower()
+    if plan is None or plan.monthly_cents is None or interval not in _catalog.INTERVALS:
+        return jsonify({"error": "unknown plan or interval"}), 400
+    try:
+        extra_seats = int(body.get("extra_seats") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "extra_seats must be an integer"}), 400
+    if extra_seats < 0 or extra_seats > 500:
+        return jsonify({"error": "extra_seats must be between 0 and 500"}), 400
+
+    from services.tenant_context import resolve_active_company
+    company = resolve_active_company(current_user)
+    if company is None:
+        return jsonify({"error": "company not found"}), 404
+    if not _user_can_manage_billing(current_user, company):
+        return jsonify({"error": "forbidden"}), 403
+    if not company.stripe_subscription_id:
+        return jsonify({"error": "No subscription yet. Choose a plan at checkout first.", "code": "NO_SUBSCRIPTION"}), 409
+
+    new_seats = None if plan.seats is None else plan.seats + extra_seats
+    used_seats = entitlements.seats_used(company.id)
+    if new_seats is not None and used_seats > new_seats:
+        return jsonify({"error": f"{plan.name} allows {new_seats} seats but {used_seats} people are in this account. "
+                                 "Remove people or add seats first.", "code": "DOWNGRADE_SEATS"}), 409
+    used_contacts = entitlements.contacts_used(company.id)
+    if plan.contacts is not None and not plan.contact_overage and used_contacts > plan.contacts:
+        return jsonify({"error": f"{plan.name} includes {plan.contacts:,} contacts but this account has "
+                                 f"{used_contacts:,}. Archive contacts or choose a larger plan.",
+                        "code": "DOWNGRADE_CONTACTS"}), 409
+    linked = len(entitlements.account_company_ids(company.id))
+    if plan.workspaces is not None and linked > plan.workspaces:
+        return jsonify({"error": f"{plan.name} allows {plan.workspaces} workspace(s); this account has {linked}.",
+                        "code": "DOWNGRADE_WORKSPACES"}), 409
+    try:
+        sub = change_subscription_plan(company.stripe_subscription_id, plan.lookup_key(interval), extra_seats)
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 503
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception:
+        logger.exception("Stripe plan change failed")
+        return jsonify({"error": "plan change failed"}), 502
+    security_audit.record("billing.plan.changed", company_id=company.id,
+                          detail={"lookup_key": plan.lookup_key(interval), "status": getattr(sub, "status", None)})
+    return jsonify({"success": True, "plan": plan.plan_id, "interval": interval, "extra_seats": extra_seats,
+                    "status": getattr(sub, "status", None)}), 200
 
 
 @stripe_webhook_bp.route("/api/stripe/create-portal-session", methods=["POST"])
@@ -1008,13 +1099,18 @@ def stripe_webhook():
                 # if applied. The authoritative source for seats including
                 # add-ons is the customer.subscription.updated handler.
                 if lookup_key and lookup_key in TIER_BY_LOOKUP_KEY:
-                    from services.stripe_billing import included_contacts_for_tier
+                    # Terms come from the versioned catalog (services/plans.py)
+                    # keyed by the lookup key, so a later price version never
+                    # changes this subscription. Seat add-ons bought at
+                    # checkout are in the session metadata; the authoritative
+                    # recount happens on customer.subscription.updated.
+                    from services.stripe_billing import apply_subscription_terms
                     tier, seats = tier_for_lookup_key(lookup_key)
-                    company.stripe_price_lookup_key = lookup_key
-                    company.billing_tier            = tier
-                    company.subscription_tier       = tier
-                    company.max_team_members        = seats  # None = unlimited
-                    company.included_contacts       = included_contacts_for_tier(tier)
+                    try:
+                        extra = max(0, int(metadata.get("extra_seats") or 0))
+                    except (TypeError, ValueError):
+                        extra = 0
+                    apply_subscription_terms(company, lookup_key, None if seats is None else seats + extra)
 
                 # Discover the metered ``contacts_usage`` subscription item
                 # (if Stripe attached one) and persist it so future usage
@@ -1041,9 +1137,11 @@ def stripe_webhook():
                 # idempotency on stripe_event_id (claim_row above) prevents
                 # double-processing if Stripe retries this event.
                 if (
-                    metadata.get("include_setup_fee") == "true"
+                    (metadata.get("include_setup_fee") == "true" or metadata.get("include_onboarding") == "true")
                     and not getattr(company, "setup_fee_paid", False)
                 ):
+                    # ``setup_fee_paid`` also records the optional assisted
+                    # onboarding purchase (one-time; never mandatory).
                     from datetime import datetime as _dt
                     company.setup_fee_paid                = True
                     company.setup_fee_paid_at             = _dt.utcnow()
@@ -1143,14 +1241,8 @@ def stripe_webhook():
                 # subscription items (handles add-on quantity changes).
                 tier, seats, primary_lookup = compute_seats_from_subscription(obj)
                 if primary_lookup:
-                    from services.stripe_billing import (
-                        included_contacts_for_tier, find_contacts_usage_item_id,
-                    )
-                    company.stripe_price_lookup_key = primary_lookup
-                    company.billing_tier            = tier
-                    company.subscription_tier       = tier
-                    company.max_team_members        = seats
-                    company.included_contacts       = included_contacts_for_tier(tier)
+                    from services.stripe_billing import apply_subscription_terms, find_contacts_usage_item_id
+                    apply_subscription_terms(company, primary_lookup, seats)
                     # Re-sync the metered usage item id so it tracks any
                     # mid-cycle subscription mutation done in the portal.
                     usage_item = find_contacts_usage_item_id(obj)

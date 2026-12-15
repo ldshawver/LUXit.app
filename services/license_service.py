@@ -25,6 +25,20 @@ INTERNAL_OWNER_STATUS = "internal_owner"
 INTERNAL_OWNER_CLASSIFICATIONS = {"internal_owner", "complimentary_lifetime"}
 STANDARD_CLASSIFICATION = "standard"
 
+# Feature licenses that also require the workspace's plan to include the
+# feature (services/plans.py). Managed, custom and internal-owner workspaces
+# include every feature, so only self-serve plans are affected.
+PLAN_FEATURE_FOR_LICENSE = {
+    "phone_pwa_communications": "phone_pwa",
+    "sms_campaigns": "sms_campaigns",
+}
+
+
+def _license_row_or_none(company_id, feature_key):
+    from models import TenantLicense
+    return TenantLicense.query.filter_by(company_id=int(company_id), feature_key=feature_key).first()
+
+
 FEATURE_MODULE_SEEDS = [
     ("phone_pwa_communications", "Phone/PWA Communications", "communications", Decimal("99.00")),
     ("sms_campaigns", "SMS Campaigns", "marketing", Decimal("49.00")),
@@ -238,6 +252,13 @@ def license_status_details(company_id, feature_key, now=None, seed_defaults=True
             "warning": None,
             "classification": grant.classification,
         }
+    plan_feature = PLAN_FEATURE_FOR_LICENSE.get(feature_key)
+    if plan_feature:
+        from services import entitlements
+        if not entitlements.has_plan_feature(company_id, plan_feature):
+            row = _license_row_or_none(company_id, feature_key)
+            return {"allowed": False, "status": "plan_excludes", "license": row, "warning": None,
+                    "classification": STANDARD_CLASSIFICATION}
     license_row = get_company_license(company_id, feature_key, seed_defaults=seed_defaults)
     if not license_row:
         return {"allowed": False, "status": "missing", "license": None, "warning": None, "classification": STANDARD_CLASSIFICATION}
@@ -264,6 +285,8 @@ def license_block_message(details, company, feature_label):
     row = details.get("license")
     if status == "missing":
         return f"{feature_label} is not licensed for {name}. No license has been assigned to this workspace."
+    if status == "plan_excludes":
+        return f"{feature_label} is not included in the current plan for {name}. Upgrade to Professional or higher."
     if status == "suspended":
         reason = getattr(row, "suspension_reason", None)
         suffix = f" (reason: {reason})" if reason else ""

@@ -37,22 +37,20 @@ def account_status(company, user):
     from services.license_service import PHONE_PWA_FEATURE, license_status_details
     from services.stripe_billing import compute_contacts_overage, included_contacts_for_tier
 
-    free = entitlements.is_free_plan(company.id)
+    resolved = entitlements.resolve(company.id)
+    free = resolved.is_free
     source = _plan_source(company.id)
     tier = company.billing_tier or company.subscription_tier
 
     pending = len(invitations.pending_invitations(company.id))
-    members = company.team_member_count
-    seat_limit = company.max_team_members
+    members = entitlements.seats_used(company.id)
+    seat_limit = resolved.seats
 
-    used = _contacts_used(company.id)
-    if free:
-        contact_limit, overage = entitlements.FREE_PLAN_MAX_CONTACTS, 0
-    elif source == "managed" and not company.stripe_subscription_id:
-        contact_limit, overage = None, 0
-    else:
-        contact_limit = getattr(company, "included_contacts", None) or included_contacts_for_tier(tier)
-        overage = compute_contacts_overage(used, contact_limit)
+    used = entitlements.contacts_used(company.id)
+    contact_limit = resolved.contacts
+    overage = compute_contacts_overage(used, contact_limit) if resolved.contact_overage else 0
+    usage = {m: {"used": entitlements.usage_this_period(company.id, m), "allowance": resolved.allowance(m)}
+             for m in ("ai_requests", "sms_segments", "voice_minutes", "email_sends")}
 
     phone = license_status_details(company.id, PHONE_PWA_FEATURE)
     access = user.get_company_access(company.id) if user is not None else None
@@ -62,6 +60,11 @@ def account_status(company, user):
         "plan": {
             "source": source,
             "tier": "free" if free else tier,
+            "plan_id": resolved.plan_id,
+            "plan_name": resolved.plan.name if resolved.plan else None,
+            "entitlement_source": resolved.source,
+            "workspaces": {"limit": resolved.workspaces,
+                           "used": len(entitlements.account_company_ids(company.id))},
             "billing_status": company.billing_status,
             "free": free,
             "grace_period_ends_at": company.grace_period_ends_at.isoformat() if company.grace_period_ends_at else None,
@@ -73,10 +76,12 @@ def account_status(company, user):
             "crm": True,
             "ask_luxit": True,
             "automations": True,
-            "ai": not free,
+            "ai": resolved.has("ai"),
+            "plan_features": sorted(resolved.features),
             "phone_sms": {"allowed": phone["allowed"], "status": phone["status"], "warning": phone["warning"]},
             "tenant_email_send": os.environ.get("LUXIT_TENANT_EMAIL_SEND_ENABLED", "").lower() in ("1", "true", "yes"),
         },
+        "usage": usage,
         "can_manage_billing": _user_can_manage_billing(user, company),
         "billing_url": "/app/billing",
     }

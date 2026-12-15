@@ -441,7 +441,7 @@ def signup():
         security_audit.record("auth.signup", actor=user, company_id=user.default_company_id,
                               target_user_id=user.id)
     if status in ("created", "unverified_existing"):
-        _send_verification_email(user)
+        _send_verification_email(user, **_intended_plan(request.form))
     elif status == "exists":
         _send_account_email(
             user.email,
@@ -456,11 +456,26 @@ def signup():
     return render_template("auth/signup_sent.html", show_resend=False)
 
 
-def _send_verification_email(user):
+def _intended_plan(source) -> dict:
+    """A plan picked on the pricing page, validated against the catalog.
+
+    Only current, sellable plan keys and known intervals pass; anything else
+    is dropped, so the value is safe to put in a URL.
+    """
+    from services import plans as catalog
+    plan = catalog.current_plan(str(source.get("plan") or "").strip().lower())
+    interval = str(source.get("interval") or "month").strip().lower()
+    if plan is None or not plan.monthly_cents or interval not in catalog.INTERVALS:
+        return {}
+    return {"plan": plan.key, "interval": interval}
+
+
+def _send_verification_email(user, plan=None, interval=None):
     from services import signup as svc
     if not svc.may_send(user):
         return False
-    verify_url = url_for("auth.verify_email", token=svc.make_token(user.id, user.email), _external=True)
+    extra = _intended_plan({"plan": plan, "interval": interval}) if plan else {}
+    verify_url = url_for("auth.verify_email", token=svc.make_token(user.id, user.email), _external=True, **extra)
     ok = _send_account_email(
         user.email,
         "Confirm your email for LUXit",
@@ -485,7 +500,7 @@ def verify_email(token):
         revoked = getattr(user, "session_revoked_at", None)
         _session["user_session_revoked_at"] = revoked.isoformat() if revoked else None
         flash("Email confirmed. Choose a plan to finish setting up your workspace.", "success")
-        return redirect(url_for("main.billing_page"))
+        return redirect(url_for("main.billing_page", **_intended_plan(request.args)))
     return render_template("auth/verify_result.html", outcome=outcome)
 
 
