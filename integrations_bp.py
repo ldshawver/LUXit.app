@@ -540,6 +540,7 @@ _COMPANY_PROVIDERS = [
     ("mailchimp",       "Mailchimp",             "Email",        "company", "mail",       ["MAILCHIMP_API_KEY"]),
     ("zapier",          "Zapier Webhook",         "Automation",  "company", "zap",        ["ZAPIER_WEBHOOK_KEY"]),
     ("google_analytics","Google Analytics",      "Analytics",    "company", "bar-chart",  ["GA4_PROPERTY_ID"]),
+    ("mypaylink",       "MyPayLink",             "Payroll & Billing", "company", "link",  ["MYPAYLINK_API_URL", "MYPAYLINK_API_KEY"]),
 ]
 
 
@@ -797,6 +798,13 @@ def api_hub_test(slug):
         elif slug == "github":
             from services.integrations.health import check_one
             hc = check_one("github")
+            result.update(status=hc.get("status", "error"),
+                          detail=hc.get("detail", ""))
+
+        elif slug == "mypaylink":
+            # Company-scoped only: each company links its own MyPayLink account.
+            from services.integrations.mypaylink_service import health_check as _mpl_health
+            hc = _mpl_health(cid)
             result.update(status=hc.get("status", "error"),
                           detail=hc.get("detail", ""))
 
