@@ -155,29 +155,84 @@ def api_create_campaign():
     cid = tenant_id()
     if not cid:
         return _json_error("tenant/company is required", 400)
-    campaign = Campaign(company_id=cid, name=data.get("name") or "Untitled Campaign", subject=data.get("subject"), status=data.get("status") or "draft")
+    status = data.get("status") or "draft"
+    if status not in EMAIL_CLIENT_STATUSES:
+        return _json_error("status must be draft or scheduled", 400, code="bad_status")
+    campaign = Campaign(company_id=cid, name=data.get("name") or "Untitled Campaign", subject=data.get("subject"),
+                        status=status, created_by_user_id=current_user.id)
+    err = _apply_email_fields(campaign, data)
+    if err:
+        return err
     db.session.add(campaign)
     db.session.commit()
     return jsonify({"success": True, "campaign": {"id": campaign.id, "name": campaign.name, "status": campaign.status}}), 201
+
+
+# Statuses a client may set directly. Delivery statuses (queued, sending,
+# sent, partial, failed) are set only by the delivery code.
+EMAIL_CLIENT_STATUSES = {"draft", "scheduled", "archived"}
+EMAIL_EDITABLE_STATUSES = {"draft", "scheduled", "paused", "failed_preflight", None}
+_EMAIL_FIELD_LIMITS = {"subject": 500, "from_name": 120, "reply_to": 255, "audience_segment": 100,
+                       "html_body": 500_000, "text_body": 200_000}
+
+
+def _apply_email_fields(c, data):
+    """Copy email content fields from a request, with size and format checks."""
+    import re as _re
+    for field, limit in _EMAIL_FIELD_LIMITS.items():
+        if field in data:
+            value = data[field]
+            if value is not None and (not isinstance(value, str) or len(value) > limit):
+                return _json_error(f"{field} must be text of at most {limit} characters", 400, code="bad_field")
+            setattr(c, field, value.strip() if isinstance(value, str) and field != "html_body" else value)
+    if getattr(c, "reply_to", None) and not _re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", c.reply_to):
+        return _json_error("reply_to must be an email address", 400, code="bad_reply_to")
+    if "scheduled_at" in data:
+        raw = data["scheduled_at"]
+        try:
+            c.scheduled_at = datetime.fromisoformat(raw.replace("Z", "+00:00")).replace(tzinfo=None) if raw else None
+        except (AttributeError, ValueError):
+            return _json_error("scheduled_at must be an ISO 8601 UTC timestamp", 400, code="bad_scheduled_at")
+    return None
+
+
+def _email_campaign_json(c):
+    return {"id": c.id, "name": c.name, "subject": c.subject, "status": c.status or "draft",
+            "status_reason": c.status_reason, "from_name": c.from_name, "reply_to": c.reply_to,
+            "audience_segment": c.audience_segment, "html_body": c.html_body, "text_body": c.text_body,
+            "scheduled_at": c.scheduled_at.isoformat() if c.scheduled_at else None,
+            "editable": c.status in EMAIL_EDITABLE_STATUSES}
 
 
 @marketing_api_bp.get("/campaigns/<int:campaign_id>")
 @login_required
 def api_campaign_detail(campaign_id):
     c = Campaign.query.filter_by(id=campaign_id, company_id=tenant_id()).first_or_404()
-    return jsonify({"success": True, "campaign": {"id": c.id, "name": c.name, "subject": c.subject, "status": c.status}})
+    return jsonify({"success": True, "campaign": _email_campaign_json(c)})
 
 
 @marketing_api_bp.put("/campaigns/<int:campaign_id>")
 @login_required
 def api_update_campaign(campaign_id):
     c = Campaign.query.filter_by(id=campaign_id, company_id=tenant_id()).first_or_404()
+    err = _require_edit(c.company_id)
+    if err:
+        return err
     data = request.get_json(silent=True) or {}
-    for field in ("name", "subject", "status"):
-        if field in data:
-            setattr(c, field, data[field])
+    if c.status not in EMAIL_EDITABLE_STATUSES and set(data) - {"name"}:
+        return _json_error(f"A campaign that is {c.status} can't be edited.", 409, code="not_editable")
+    if "status" in data and data["status"] not in EMAIL_CLIENT_STATUSES:
+        return _json_error("status must be draft, scheduled or archived", 400, code="bad_status")
+    if "name" in data:
+        c.name = data["name"]
+    if "status" in data:
+        c.status = data["status"]
+    err = _apply_email_fields(c, data)
+    if err:
+        db.session.rollback()
+        return err
     db.session.commit()
-    return jsonify({"success": True})
+    return jsonify({"success": True, "campaign": _email_campaign_json(c)})
 
 
 @marketing_api_bp.post("/campaigns/<int:campaign_id>/archive")
@@ -193,7 +248,9 @@ def api_archive_campaign(campaign_id):
 @login_required
 def api_duplicate_campaign(campaign_id):
     c = Campaign.query.filter_by(id=campaign_id, company_id=tenant_id()).first_or_404()
-    dup = Campaign(company_id=c.company_id, name=f"{c.name} Copy", subject=c.subject, status="draft")
+    dup = Campaign(company_id=c.company_id, name=f"{c.name} Copy", subject=c.subject, status="draft",
+                   html_body=c.html_body, text_body=c.text_body, from_name=c.from_name, reply_to=c.reply_to,
+                   audience_segment=c.audience_segment, created_by_user_id=current_user.id)
     db.session.add(dup)
     db.session.commit()
     return jsonify({"success": True, "campaign": {"id": dup.id}})
@@ -343,6 +400,16 @@ def api_sms_send(cid):
     except CampaignWorkflowError as exc:
         return _workflow_error(exc, cid, "send")
     db.session.commit()
+    from services.campaign_dispatch import worker_mode
+    if worker_mode():
+        result = SMSService.enqueue_campaign_send(c.id, user=current_user)
+        if result.get("status_code") in (402, 403, 404, 409):
+            return _json_error(result.get("error"), result["status_code"], code="send_refused")
+        db.session.add(MarketingAuditLog(company_id=c.company_id, created_by_user_id=current_user.id,
+                                         entity_type="sms_campaign", entity_id=c.id, action="sms_campaign_queued",
+                                         details={"mode": "worker"}))
+        db.session.commit()
+        return jsonify({"success": True, "queued": True, "campaign_id": c.id, "status": "queued"}), 202
     result = SMSService.send_campaign(c.id, user=current_user)
     if result.get("status_code") in (402, 403, 404, 409):
         return _json_error(result.get("error"), result["status_code"], code="send_refused")
@@ -1444,20 +1511,67 @@ def api_contact_marketing_preferences(contact_id):
 @marketing_api_bp.post("/campaigns/<int:campaign_id>/send")
 @login_required
 def api_email_campaign_send(campaign_id):
+    """Queue an email campaign for the delivery worker (T-13).
+
+    Nothing is sent in this request. Until delivery is enabled on the server
+    (EMAIL_CAMPAIGN_DELIVERY_ENABLED + a configured transport) this returns
+    501 and reports who *would* be eligible, so no one is told a send happened.
+    """
+    from services import email_campaign_delivery as delivery
     c = Campaign.query.filter_by(id=campaign_id, company_id=tenant_id()).first_or_404()
-    # This endpoint used to write campaign_recipient rows and flip the campaign
-    # to "sent", but nothing ever delivered email. Until a delivery worker
-    # exists it reports who *would* be eligible (same suppression rules) and
-    # refuses, so no one is told a send happened.
-    eligible = 0; skipped = []
-    for contact in _audience_query(c.company_id).all():
-        reason = marketing_skip_reason(contact, "email")
-        if reason:
-            skipped.append({"contact_id": contact.id, "reason": reason})
-        else:
-            eligible += 1
-    return _json_error("Email campaign delivery is not available yet; nothing was sent.", 501,
-                       campaign_id=c.id, campaign_status=c.status, eligible=eligible, skipped=skipped)
+    err = _require_edit(c.company_id)
+    if err:
+        return err
+    try:
+        result = delivery.prepare_send(c, user=current_user)
+    except delivery.DeliveryError as exc:
+        db.session.rollback()
+        extra = dict(exc.extra)
+        if exc.status == 501:
+            eligible, skipped = delivery._eligible_contacts(c)
+            extra.update(eligible=len(eligible),
+                         skipped=[{"contact_id": ct.id, "reason": r} for ct, r in skipped])
+        return _json_error(str(exc), exc.status, code=exc.code, campaign_id=c.id, campaign_status=c.status, **extra)
+    _audit(c.company_id, "email_campaign_queued", "campaign", c.id,
+           {"eligible": result["eligible"], "skipped": result["skipped"]})
+    db.session.commit()
+    return jsonify({"success": True, "status": "queued", "campaign_id": c.id, **result}), 202
+
+
+@marketing_api_bp.get("/campaigns/<int:campaign_id>/delivery")
+@login_required
+def api_email_campaign_delivery(campaign_id):
+    """Per-recipient delivery status (counts, plus one page of recipients)."""
+    from services import email_campaign_delivery as delivery
+    c = Campaign.query.filter_by(id=campaign_id, company_id=tenant_id()).first_or_404()
+    status = request.args.get("status")
+    page = max(1, int(request.args.get("page") or 1))
+    q = CampaignRecipient.query.filter(CampaignRecipient.campaign_id == c.id, CampaignRecipient.status.isnot(None))
+    if status:
+        q = q.filter(CampaignRecipient.status == status)
+    rows = q.order_by(CampaignRecipient.id.asc()).offset((page - 1) * 100).limit(100).all()
+    return jsonify({"success": True, **delivery.delivery_summary(c), "page": page, "recipients": [
+        {"id": r.id, "contact_id": r.contact_id, "email": r.email, "status": r.status,
+         "sent_at": r.sent_at.isoformat() if r.sent_at else None, "error": r.error_message} for r in rows]})
+
+
+@marketing_api_bp.post("/campaigns/<int:campaign_id>/pause")
+@login_required
+def api_email_campaign_pause(campaign_id):
+    """Stop a queued or sending campaign after the current batch. Send again to resume."""
+    c = Campaign.query.filter_by(id=campaign_id, company_id=tenant_id()).first_or_404()
+    err = _require_edit(c.company_id)
+    if err:
+        return err
+    paused = (Campaign.query.filter(Campaign.id == c.id, Campaign.status.in_(("queued", "sending")))
+              .update({"status": "paused", "status_reason": "paused by user"}, synchronize_session=False))
+    if not paused:
+        db.session.rollback()
+        return _json_error(f"Only a queued or sending campaign can be paused (it is {c.status}).", 409,
+                           code="bad_status")
+    _audit(c.company_id, "email_campaign_paused", "campaign", c.id, {})
+    db.session.commit()
+    return jsonify({"success": True, "status": "paused"})
 
 # ---------------------------------------------------------------------------
 # Contact Intelligence / CRM admin APIs

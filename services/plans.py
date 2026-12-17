@@ -43,7 +43,7 @@ class Feature:
 FEATURES = {f.key: f for f in (
     Feature("crm_core", "CRM, unified contacts and timelines", accepted=True, enforced=False),
     Feature("segments", "Contact segmentation", accepted=False, enforced=False),
-    Feature("email_campaigns", "Email campaigns", accepted=False, enforced=False),
+    Feature("email_campaigns", "Email campaigns", accepted=False, enforced=True),
     Feature("marketing_calendar", "Marketing calendar", accepted=False, enforced=False),
     Feature("social_scheduling", "Social media scheduling", accepted=False, enforced=False),
     Feature("automation_basic", "Basic workflow automation", accepted=False, enforced=False),

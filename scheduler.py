@@ -166,7 +166,7 @@ def init_scheduler(app):
     # A job an operator paused must stay paused across restarts and upgrades.
     paused = _paused_job_ids(
         jobstore, ("weekly_contact_dedupe", "tuya_notification_reconciliation", "crm_task_reminders",
-                   "crm_inactivity_scan")
+                   "crm_inactivity_scan", "sms_campaign_dispatch", "campaign_dispatch")
     )
     for job_id in sorted(paused):
         logging.warning("Scheduler job %s is paused in the jobstore; keeping it paused", job_id)
@@ -237,19 +237,40 @@ def init_scheduler(app):
     else:
         logging.warning("SMS_CAMPAIGN_DISPATCH_ENABLED is not set; scheduled SMS campaigns will not auto-send")
 
+    # Durable campaign delivery queue (T-13 email, T-14 SMS). Runs when the
+    # web tier enqueues (CAMPAIGN_SEND_MODE=worker) or email delivery is on.
+    from services.campaign_dispatch import dispatcher_enabled, email_delivery_enabled
+    if dispatcher_enabled():
+        scheduler.add_job(
+            func=run_campaign_dispatch,
+            trigger="interval",
+            seconds=int(os.environ.get("CAMPAIGN_DISPATCH_INTERVAL_SECONDS", "10")),
+            id="campaign_dispatch",
+            name="Send queued SMS/email campaigns",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            **_keep_paused("campaign_dispatch"),
+        )
+    else:
+        logging.warning("Campaign dispatch queue is off (CAMPAIGN_SEND_MODE != worker and email delivery disabled)")
+
     # Start scheduler
     scheduler.start()
-    
-    # Schedule any existing campaigns that are due
-    with app.app_context():
-        scheduled_campaigns = Campaign.query.filter_by(status='scheduled').all()
-        for campaign in scheduled_campaigns:
-            if campaign.scheduled_at and campaign.scheduled_at > datetime.utcnow():
-                schedule_campaign(campaign, app)
-            else:
-                # Past due, mark as failed
-                campaign.status = 'failed'
-                db.session.commit()
+
+    # Legacy email scheduling: only while the new email delivery is off. The
+    # new path promotes due scheduled campaigns in run_campaign_dispatch, and
+    # must not have them marked failed here after downtime.
+    if not email_delivery_enabled():
+        with app.app_context():
+            scheduled_campaigns = Campaign.query.filter_by(status='scheduled').all()
+            for campaign in scheduled_campaigns:
+                if campaign.scheduled_at and campaign.scheduled_at > datetime.utcnow():
+                    schedule_campaign(campaign, app)
+                else:
+                    # Past due, mark as failed
+                    campaign.status = 'failed'
+                    db.session.commit()
     
     logging.info("Email scheduler initialized")
     return scheduler
@@ -281,6 +302,13 @@ def shutdown_scheduler():
     if scheduler:
         scheduler.shutdown()
         scheduler = None
+
+def run_campaign_dispatch():
+    from app import app
+    with app.app_context():
+        from services.campaign_dispatch import dispatch_once
+        return dispatch_once()
+
 
 def run_due_sms_campaigns():
     from app import app

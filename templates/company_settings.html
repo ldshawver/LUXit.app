@@ -122,6 +122,10 @@
                 <input type="text" id="website_url" value="{{ company.website_url or '' }}">
             </div>
             <div class="form-group">
+                <label>Business postal address (printed in marketing emails; required by CAN-SPAM)</label>
+                <textarea id="postal_address" rows="3" maxlength="500">{{ company.postal_address or '' }}</textarea>
+            </div>
+            <div class="form-group">
                 <label>Logo Path</label>
                 <input type="text" id="logo_path" value="{{ company.logo_path or '' }}">
             </div>
@@ -771,6 +775,7 @@ async function saveBrandSettings() {
         accent_color: document.getElementById('accent_color').value,
         font_family: document.getElementById('font_family').value,
         website_url: document.getElementById('website_url').value,
+        postal_address: document.getElementById('postal_address').value,
         logo_path: document.getElementById('logo_path').value
     };
     
