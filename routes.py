@@ -7134,6 +7134,11 @@ def save_company_settings(company_id):
             company.font_family = data['font_family']
         if 'website_url' in data:
             company.website_url = data['website_url']
+        if 'postal_address' in data:
+            address = (data.get('postal_address') or '').strip()
+            if len(address) > 500:
+                return jsonify({'success': False, 'error': 'Postal address is too long'}), 400
+            company.postal_address = address or None
         if 'logo_path' in data:
             company.logo_path = data['logo_path']
         
@@ -11841,8 +11846,12 @@ def send_sms_campaign(campaign_id):
                 flash(exc.message, 'danger')
                 return redirect(url_for('main.sms_campaigns')), exc.status
             recipient_count = SMSRecipient.query.filter_by(campaign_id=campaign_id, status='pending').count()
-            if recipient_count > SMSService.ASYNC_RECIPIENT_THRESHOLD:
-                result = SMSService.queue_campaign_send(campaign_id, app=current_app._get_current_object()) if SMSService else {'success': False, 'error': 'SMS service unavailable'}
+            from services.campaign_dispatch import worker_mode
+            if worker_mode() or recipient_count > SMSService.ASYNC_RECIPIENT_THRESHOLD:
+                if worker_mode():
+                    result = SMSService.enqueue_campaign_send(campaign_id, user=current_user)
+                else:
+                    result = SMSService.queue_campaign_send(campaign_id, app=current_app._get_current_object()) if SMSService else {'success': False, 'error': 'SMS service unavailable'}
                 if result.get('success'):
                     flash(f"SMS campaign queued for {recipient_count} recipient(s).", 'success')
                 elif result.get('status_code') == 409:

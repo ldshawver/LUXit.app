@@ -98,7 +98,39 @@ class SMSService:
             return campaign, {'success': True}
 
     @classmethod
-    def queue_campaign_send(cls, campaign_id, app=None):
+    def enqueue_campaign_send(cls, campaign_id, user=None):
+        """Worker mode: validate now, send later on the worker (T-14).
+
+        The sender line is authorized here against the requesting user (the
+        worker sends with no user), then the campaign is marked ``queued``.
+        ``services.campaign_dispatch`` picks it up within seconds.
+        """
+        from extensions import db
+        from models import SMSCampaign
+        from services.phone_line_service import PhoneLineService
+        campaign = db.session.get(SMSCampaign, campaign_id)
+        if campaign is None:
+            return {'success': False, 'error': 'Campaign not found', 'status_code': 404}
+        sender = PhoneLineService.resolve_campaign_sender(campaign.company_id, campaign.from_phone_number_id, user=user)
+        if not sender.get('success'):
+            cls._audit_campaign_event(campaign.company_id, 'send_rejected_sender', campaign.id, campaign.status)
+            db.session.commit()
+            return {'success': False, 'error': sender.get('error') or 'No authorized sender phone line.',
+                    'status_code': 403, 'sender_missing': True}
+        campaign.from_phone_number_id = sender['phone_number'].id
+        campaign.from_phone_number = sender['from_phone']
+        campaign, result = cls.begin_send(campaign_id, queued=True)
+        if not result.get('success'):
+            return result
+        campaign.queued_at = datetime.utcnow()
+        db.session.commit()
+        return {'success': True, 'queued': True, 'campaign_id': campaign_id}
+
+    @classmethod
+    def queue_campaign_send(cls, campaign_id, app=None, user=None):
+        from services.campaign_dispatch import worker_mode
+        if worker_mode():
+            return cls.enqueue_campaign_send(campaign_id, user=user)
         campaign, result = cls.begin_send(campaign_id, queued=True)
         if not result.get('success'):
             return result
@@ -405,6 +437,10 @@ class SMSService:
             return {"success": False, "error": counts["explanation"], "counts": counts, "sent": 0}
         campaign.status = "draft"  # allow the guarded canonical sender to transition it
         db.session.commit()
+        from services.campaign_dispatch import worker_mode
+        if worker_mode():
+            # Hand off to the durable queue: survives a worker restart mid-send.
+            return cls.enqueue_campaign_send(campaign.id, user=None)
         return cls.send_campaign(campaign.id)
 
     @classmethod
@@ -430,7 +466,7 @@ class SMSService:
         return results
 
     @classmethod
-    def send_campaign(cls, campaign_id, transition=True, user=None):
+    def send_campaign(cls, campaign_id, transition=True, user=None, heartbeat=None):
         """Send an SMS campaign to its materialized pending recipients.
 
         This is the single canonical send path (UI send, API send, background
@@ -444,6 +480,8 @@ class SMSService:
         * all pending recipients are processed in ``batch_size`` chunks in one
           run, so a campaign larger than one batch never strands recipients
           in a "scheduled" state that nothing re-dispatches;
+        * ``heartbeat`` (worker queue) is called after every batch to extend
+          the campaign's lease; it raises if another worker took over;
         * a recipient is claimed (``status='sending'``) and committed before
           the provider call, so a crash or concurrent worker cannot send it
           twice -- a claimed-but-unconfirmed row is left for manual review,
@@ -540,17 +578,25 @@ class SMSService:
                     failed += 1
                 db.session.commit()
             db.session.commit()
+            if heartbeat is not None:
+                heartbeat()
 
         if halted:
             cls._audit_campaign_event(campaign.company_id, 'send_halted', campaign.id, campaign.status)
             db.session.commit()
             return {'success': sent > 0, 'sent': sent, 'failed': failed, 'skipped': skipped,
                     'total': processed, 'halted': campaign.status}
-        if sent == 0 and (failed or skipped or not processed):
+        # Final state from the recipients table, not this run's counters: a
+        # run that resumes after a restart may find nothing left to send.
+        sent_total = (SMSRecipient.query
+                      .filter(SMSRecipient.campaign_id == campaign_id,
+                              SMSRecipient.status.in_(('sent', 'delivered', 'replied')))
+                      .count())
+        if sent_total == 0:
             campaign.status = 'failed'
         else:
             campaign.status = 'completed'
-            campaign.sent_at = datetime.utcnow()
+            campaign.sent_at = campaign.sent_at or datetime.utcnow()
         cls._audit_campaign_event(campaign.company_id, 'send_finished', campaign.id, campaign.status)
         db.session.commit()
 

@@ -749,6 +749,8 @@ class Company(db.Model):
     logo_path = db.Column(db.String(255))
     icon_path = db.Column(db.String(255))
     website_url = db.Column(db.String(255))
+    # CAN-SPAM: physical postal address printed in every marketing email.
+    postal_address = db.Column(db.Text)
     primary_color = db.Column(db.String(20), default='#bc00ed')
     secondary_color = db.Column(db.String(20), default='#00ffb4')
     accent_color = db.Column(db.String(20), default='#e4055c')
@@ -1269,19 +1271,40 @@ class Campaign(db.Model):
     ai_generated = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    # Email delivery (migrations/20261216_campaign_delivery_queue.sql).
+    html_body = db.Column(db.Text)
+    text_body = db.Column(db.Text)
+    from_name = db.Column(db.String(120))
+    reply_to = db.Column(db.String(255))
+    audience_segment = db.Column(db.String(100))
+    created_by_user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
+    queued_at = db.Column(db.DateTime)
+    send_started_at = db.Column(db.DateTime)
+    send_completed_at = db.Column(db.DateTime)
+    status_reason = db.Column(db.String(255))
+    dispatch_lease_owner = db.Column(db.String(64))
+    dispatch_lease_until = db.Column(db.DateTime)
+
+    def _count_status(self, *statuses):
+        from sqlalchemy import func
+        return (db.session.query(func.count(CampaignRecipient.id))
+                .filter(CampaignRecipient.campaign_id == self.id, CampaignRecipient.status.in_(statuses))
+                .scalar() or 0)
 
     @property
     def total_recipients(self):
         from sqlalchemy import func
-        return db.session.query(func.count(CampaignRecipient.id)).filter_by(campaign_id=self.id).scalar() or 0
+        return (db.session.query(func.count(CampaignRecipient.id))
+                .filter(CampaignRecipient.campaign_id == self.id, CampaignRecipient.status.isnot(None))
+                .scalar() or 0)
 
     @property
     def sent_count(self):
-        return self.total_recipients if self.status in ('sent', 'active') else 0
+        return self._count_status("sent")
 
     @property
     def failed_count(self):
-        return 0
+        return self._count_status("failed")
 
 
 class CampaignRecipient(db.Model):
@@ -1292,6 +1315,17 @@ class CampaignRecipient(db.Model):
     campaign_id = db.Column(db.Integer, db.ForeignKey("campaign.id"), nullable=True)
     opened_at = db.Column(db.DateTime)
     clicked_at = db.Column(db.DateTime)
+    # Per-recipient email delivery. ``status`` is NULL on legacy rows written
+    # by the old pre-delivery endpoint; the delivery code ignores those.
+    # pending → sending (claimed, committed before the provider call) → sent | failed; or skipped.
+    company_id = db.Column(db.Integer, db.ForeignKey("company.id", ondelete="CASCADE"), nullable=True, index=True)
+    email = db.Column(db.String(255))
+    status = db.Column(db.String(20))
+    sent_at = db.Column(db.DateTime)
+    error_message = db.Column(db.Text)
+    provider_message_id = db.Column(db.String(255))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class EmailTemplate(db.Model):
@@ -1492,6 +1526,10 @@ class SMSCampaign(db.Model):
     sent_at = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    # Worker queue (migrations/20261216_campaign_delivery_queue.sql).
+    queued_at = db.Column(db.DateTime)
+    dispatch_lease_owner = db.Column(db.String(64))
+    dispatch_lease_until = db.Column(db.DateTime)
 
     recipients = db.relationship('SMSRecipient', backref='campaign', lazy='dynamic', foreign_keys='SMSRecipient.campaign_id')
 
